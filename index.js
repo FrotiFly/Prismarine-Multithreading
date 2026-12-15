@@ -1,5 +1,6 @@
 const http = require('http');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { Worker } = require('worker_threads');
 const config = require('./JSONS/config.json');
@@ -17,7 +18,11 @@ const recentDebugLogs = [];
 
 try {
   fs.mkdirSync(LOG_DIR, { recursive: true });
-  fs.writeFileSync(
+  if (fs.existsSync(DEBUG_LOG_FILE) && fs.statSync(DEBUG_LOG_FILE).size > MAX_LOG_BYTES) {
+    const existing = fs.readFileSync(DEBUG_LOG_FILE, 'utf8').split('\n').slice(-400).join('\n');
+    fs.writeFileSync(DEBUG_LOG_FILE, existing + '\n', 'utf8');
+  }
+  fs.appendFileSync(
     DEBUG_LOG_FILE,
     `=== Session started ${new Date().toISOString()} (${config.server.host}:${config.server.port}) ===\n`,
     'utf8'
@@ -48,6 +53,118 @@ function appendDebugLog(line) {
 const bots = [];
 let isShuttingDown = false;
 
+function readCpuTimesAggregate() {
+  const cpus = os.cpus() || [];
+  let idle = 0;
+  let total = 0;
+  for (const cpu of cpus) {
+    const t = cpu.times;
+    idle += t.idle;
+    total += t.user + t.nice + t.sys + t.irq + t.idle;
+  }
+  return { idle, total, cores: Math.max(1, cpus.length) };
+}
+
+function readSystemMemoryStats() {
+  const fallbackTotal = os.totalmem();
+  const fallbackFree = os.freemem();
+  let totalBytes = fallbackTotal;
+  let availableBytes = fallbackFree;
+
+  try {
+    if (fs.existsSync('/proc/meminfo')) {
+      const meminfo = fs.readFileSync('/proc/meminfo', 'utf8');
+      const totalMatch = meminfo.match(/^MemTotal:\s+(\d+)\s+kB/m);
+      const availMatch = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB/m);
+      if (totalMatch) totalBytes = Number(totalMatch[1]) * 1024;
+      if (availMatch) availableBytes = Number(availMatch[1]) * 1024;
+    }
+  } catch (_) {
+    // Fall back to os.totalmem / os.freemem
+  }
+
+  const usedBytes = Math.max(0, totalBytes - availableBytes);
+  const usedPercent = totalBytes > 0 ? (usedBytes / totalBytes) * 100 : 0;
+  return {
+    totalMB: Math.round(totalBytes / 1048576),
+    usedMB: Math.round(usedBytes / 1048576),
+    availableMB: Math.round(availableBytes / 1048576),
+    usedPercent: Number(usedPercent.toFixed(1)),
+  };
+}
+
+let prevSysCpu = readCpuTimesAggregate();
+let prevProcCpu = process.cpuUsage();
+let prevCpuSampleHr = process.hrtime.bigint();
+let latestCpuSnapshot = {
+  systemPercent: 0,
+  processPercent: 0,
+  processSingleCorePercent: 0,
+  cores: prevSysCpu.cores,
+  loadAvg1m: Number((os.loadavg()?.[0] || 0).toFixed(2)),
+};
+
+function sampleCpuMetrics() {
+  const nowSys = readCpuTimesAggregate();
+  const nowHr = process.hrtime.bigint();
+  const elapsedUs = Number(nowHr - prevCpuSampleHr) / 1000;
+  const procDelta = process.cpuUsage(prevProcCpu);
+
+  const sysTotalDelta = nowSys.total - prevSysCpu.total;
+  const sysIdleDelta = nowSys.idle - prevSysCpu.idle;
+  const sysPct = sysTotalDelta > 0
+    ? Math.max(0, Math.min(100, ((sysTotalDelta - sysIdleDelta) / sysTotalDelta) * 100))
+    : latestCpuSnapshot.systemPercent;
+
+  const procTotalUs = procDelta.user + procDelta.system;
+  const corePct = elapsedUs > 0 ? Math.max(0, (procTotalUs / elapsedUs) * 100) : latestCpuSnapshot.processSingleCorePercent;
+  const procNormPct = Math.max(0, Math.min(100, corePct / nowSys.cores));
+
+  prevSysCpu = nowSys;
+  prevProcCpu = process.cpuUsage();
+  prevCpuSampleHr = nowHr;
+
+  latestCpuSnapshot = {
+    systemPercent: Number(sysPct.toFixed(1)),
+    processPercent: Number(procNormPct.toFixed(1)),
+    processSingleCorePercent: Number(corePct.toFixed(1)),
+    cores: nowSys.cores,
+    loadAvg1m: Number((os.loadavg()?.[0] || 0).toFixed(2)),
+  };
+
+  for (const bot of bots) {
+    bot.sampleWorkerCpu();
+  }
+}
+
+const cpuTimer = setInterval(sampleCpuMetrics, 1500);
+if (typeof cpuTimer.unref === 'function') cpuTimer.unref();
+
+function getSystemTelemetry() {
+  const mem = process.memoryUsage();
+  const sysMem = readSystemMemoryStats();
+  const rssMB = Number((mem.rss / 1048576).toFixed(1));
+  const heapUsedMB = Number((mem.heapUsed / 1048576).toFixed(1));
+  const heapTotalMB = Number((mem.heapTotal / 1048576).toFixed(1));
+  const rssOfSystemPercent = sysMem.totalMB > 0
+    ? Number(((rssMB / sysMem.totalMB) * 100).toFixed(1))
+    : 0;
+
+  return {
+    uptimeSec: Math.round(process.uptime()),
+    cpu: latestCpuSnapshot,
+    memory: {
+      system: sysMem,
+      process: {
+        rssMB,
+        heapUsedMB,
+        heapTotalMB,
+        rssOfSystemPercent,
+      },
+    },
+  };
+}
+
 process.on('uncaughtException', (err) => {
   console.error('Unhandled error:', err?.stack || String(err));
 });
@@ -72,10 +189,32 @@ class MCBot {
     this.reconnectAttempts = 0;
     this.reconnectTimer = null;
     this.worker = null;
+    this.lastElu = null;
+    this.cpuPercent = 0;
+    this.heapUsedMB = 0;
+    this.heapTotalMB = 0;
+    this.pingMs = null;
     this.updatedAt = new Date().toISOString();
 
     bots.push(this);
     this.initBot();
+  }
+
+  sampleWorkerCpu() {
+    if (!this.worker?.performance?.eventLoopUtilization) {
+      this.cpuPercent = 0;
+      return;
+    }
+    try {
+      const current = this.worker.performance.eventLoopUtilization();
+      const delta = this.lastElu
+        ? this.worker.performance.eventLoopUtilization(current, this.lastElu)
+        : current;
+      this.lastElu = current;
+      this.cpuPercent = Number(Math.max(0, Math.min(100, (delta.utilization || 0) * 100)).toFixed(1));
+    } catch (_) {
+      // Worker may be shutting down
+    }
   }
 
   setState(status, lastEvent) {
@@ -93,6 +232,8 @@ class MCBot {
     }
 
     this.setState('connecting', `Connecting to ${this.host}:${this.port}`);
+    this.lastElu = null;
+    this.cpuPercent = 0;
 
     const worker = new Worker('./botWorker.js', {
       workerData: {
@@ -121,6 +262,11 @@ class MCBot {
           this.setState('spawned', 'Spawned in world');
           console.log(`[${this.username}] Spawned in world`);
           appendDebugLog(`[${this.username}][WORKER] Spawned in world`);
+          break;
+        case 'metrics':
+          if (typeof message.heapUsedMB === 'number') this.heapUsedMB = message.heapUsedMB;
+          if (typeof message.heapTotalMB === 'number') this.heapTotalMB = message.heapTotalMB;
+          if (typeof message.pingMs === 'number') this.pingMs = message.pingMs;
           break;
         case 'debugLog':
           if (message.entry) appendDebugLog(message.entry);
@@ -162,6 +308,8 @@ class MCBot {
     worker.on('exit', (code) => {
       if (this.worker !== worker) return;
       this.worker = null;
+      this.lastElu = null;
+      this.cpuPercent = 0;
       if (!isShuttingDown && code !== 0 && !this.reconnectTimer) {
         this.setState('exited', `Worker exited with code ${code}`);
         console.warn(`[${this.username}] Worker exited with code ${code}`);
@@ -176,6 +324,8 @@ class MCBot {
     if (this.worker) {
       const oldWorker = this.worker;
       this.worker = null;
+      this.lastElu = null;
+      this.cpuPercent = 0;
       oldWorker.terminate().catch(() => {});
     }
 
@@ -212,6 +362,10 @@ class MCBot {
       status: this.status,
       lastEvent: this.lastEvent,
       reconnectAttempts: this.reconnectAttempts,
+      cpuPercent: this.cpuPercent,
+      heapUsedMB: this.heapUsedMB,
+      heapTotalMB: this.heapTotalMB,
+      pingMs: this.pingMs,
       updatedAt: this.updatedAt,
     };
   }
@@ -248,69 +402,407 @@ function renderStatusHtml() {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Prismarine Multithreading</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <style>
-    body { font-family: monospace; margin: 24px; background: #111; color: #eee; }
-    h1 { margin-bottom: 8px; }
-    .meta { color: #aaa; margin-bottom: 16px; }
-    table { border-collapse: collapse; width: 100%; max-width: 900px; }
-    th, td { border: 1px solid #333; padding: 8px 12px; text-align: left; }
-    th { background: #1c1c1c; }
+    :root {
+      --bg: #0b1120;
+      --surface: #0f172a;
+      --surface-alt: #131c31;
+      --border: #1e293b;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --dim: #64748b;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 24px 40px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      letter-spacing: 0.01em;
+    }
+    .container { max-width: 1120px; margin: 0 auto; }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 24px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      color: var(--text);
+    }
+    .meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .sep { color: var(--dim); }
+    .section-title {
+      margin: 0 0 12px;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 28px;
+    }
+    @media (max-width: 900px) {
+      .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 520px) {
+      .metrics-grid { grid-template-columns: 1fr; }
+    }
+    .metric-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+    }
+    .metric-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .metric-label {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+    .metric-state {
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .state-ok { color: var(--ok); }
+    .state-warn { color: var(--warn); }
+    .state-err { color: var(--err); }
+    .metric-value {
+      font-family: 'JetBrains Mono', ui-monospace, monospace;
+      font-variant-numeric: tabular-nums;
+      font-size: 26px;
+      font-weight: 600;
+      line-height: 1.2;
+      color: var(--text);
+      margin-bottom: 10px;
+    }
+    .meter-track {
+      height: 5px;
+      width: 100%;
+      background: #1e293b;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-bottom: 10px;
+    }
+    .meter-fill {
+      height: 100%;
+      width: 100%;
+      transform-origin: left center;
+      transform: scaleX(0);
+      transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1);
+      background: var(--ok);
+    }
+    .meter-fill.state-warn { background: var(--warn); }
+    .meter-fill.state-err { background: var(--err); }
+    .metric-sub {
+      font-family: 'JetBrains Mono', ui-monospace, monospace;
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+      color: var(--dim);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .table-wrap {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    th, td {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      white-space: nowrap;
+    }
+    th {
+      background: var(--surface-alt);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    tr:last-child td { border-bottom: none; }
+    tbody tr:hover { background: rgba(255, 255, 255, 0.02); }
+    .num {
+      text-align: right;
+      font-family: 'JetBrains Mono', ui-monospace, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    .mono {
+      font-family: 'JetBrains Mono', ui-monospace, monospace;
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+    }
+    .truncate {
+      max-width: 240px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .error-banner {
+      display: none;
+      margin-bottom: 16px;
+      padding: 10px 14px;
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      background: rgba(239, 68, 68, 0.08);
+      color: #fecaca;
+      border-radius: 8px;
+      font-size: 13px;
+    }
   </style>
 </head>
 <body>
-  <h1>Prismarine Multithreading</h1>
-  <div class="meta">Target Server: ${serverLabel} | Version: ${versionLabel} | Bots: ${NUM_BOTS}</div>
-  <table>
-    <thead>
-      <tr>
-        <th>Username</th>
-        <th>Strategy</th>
-        <th>Status</th>
-        <th>Last Event</th>
-        <th>Reconnects</th>
-        <th>Updated</th>
-      </tr>
-    </thead>
-    <tbody id="bots-body">
-      <tr><td colspan="6">Loading worker status...</td></tr>
-    </tbody>
-  </table>
+  <div class="container">
+    <header class="topbar">
+      <h1>Prismarine Multithreading</h1>
+      <div class="meta">
+        <span>${serverLabel}</span>
+        <span class="sep" aria-hidden="true">&middot;</span>
+        <span>MC ${versionLabel}</span>
+        <span class="sep" aria-hidden="true">&middot;</span>
+        <span id="meta-workers">${NUM_BOTS} workers</span>
+        <span class="sep" aria-hidden="true">&middot;</span>
+        <span id="meta-uptime">Uptime --</span>
+      </div>
+    </header>
+
+    <div id="error-banner" class="error-banner" role="status"></div>
+
+    <h2 class="section-title">System &amp; Runtime Resources</h2>
+    <section class="metrics-grid" aria-label="Resource utilization">
+      <div class="metric-card">
+        <div class="metric-head">
+          <span class="metric-label">System CPU</span>
+          <span id="sys-cpu-state" class="metric-state state-ok">Nominal</span>
+        </div>
+        <div id="sys-cpu-val" class="metric-value">--%</div>
+        <div class="meter-track"><div id="sys-cpu-bar" class="meter-fill"></div></div>
+        <div id="sys-cpu-sub" class="metric-sub">Sampling cores...</div>
+      </div>
+
+      <div class="metric-card">
+        <div class="metric-head">
+          <span class="metric-label">Node Process CPU</span>
+          <span id="proc-cpu-state" class="metric-state state-ok">Nominal</span>
+        </div>
+        <div id="proc-cpu-val" class="metric-value">--%</div>
+        <div class="meter-track"><div id="proc-cpu-bar" class="meter-fill"></div></div>
+        <div id="proc-cpu-sub" class="metric-sub">All workers + server</div>
+      </div>
+
+      <div class="metric-card">
+        <div class="metric-head">
+          <span class="metric-label">System Memory</span>
+          <span id="sys-mem-state" class="metric-state state-ok">Nominal</span>
+        </div>
+        <div id="sys-mem-val" class="metric-value">--%</div>
+        <div class="meter-track"><div id="sys-mem-bar" class="meter-fill"></div></div>
+        <div id="sys-mem-sub" class="metric-sub">Sampling host RAM...</div>
+      </div>
+
+      <div class="metric-card">
+        <div class="metric-head">
+          <span class="metric-label">Process Memory (RSS)</span>
+          <span id="proc-mem-state" class="metric-state state-ok">Nominal</span>
+        </div>
+        <div id="proc-mem-val" class="metric-value">-- MB</div>
+        <div class="meter-track"><div id="proc-mem-bar" class="meter-fill"></div></div>
+        <div id="proc-mem-sub" class="metric-sub">Main heap -- MB</div>
+      </div>
+    </section>
+
+    <h2 class="section-title">Bot Workers</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Username</th>
+            <th>Strategy</th>
+            <th>Status</th>
+            <th class="num">Worker CPU</th>
+            <th class="num">Heap Used</th>
+            <th>Last Event</th>
+            <th class="num">Reconnects</th>
+            <th class="num">Updated</th>
+          </tr>
+        </thead>
+        <tbody id="bots-body">
+          <tr><td colspan="8">Loading worker status...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
   <script>
-    function createCell(text) {
+    function createCell(text, cls) {
       const td = document.createElement('td');
+      if (cls) td.className = cls;
       td.textContent = text == null ? '' : String(text);
       return td;
     }
 
+    function formatUptime(sec) {
+      if (!Number.isFinite(sec)) return '--';
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      const s = sec % 60;
+      if (h > 0) return h + 'h ' + m + 'm';
+      if (m > 0) return m + 'm ' + s + 's';
+      return s + 's';
+    }
+
+    function applySeverity(el, barEl, pct) {
+      const level = pct >= 85 ? 'err' : pct >= 65 ? 'warn' : 'ok';
+      const label = level === 'err' ? 'High' : level === 'warn' ? 'Elevated' : 'Nominal';
+      el.textContent = label;
+      el.className = 'metric-state state-' + level;
+      barEl.className = 'meter-fill' + (level === 'ok' ? '' : ' state-' + level);
+      const scale = Math.max(0, Math.min(1, pct / 100));
+      barEl.style.transform = 'scaleX(' + scale.toFixed(3) + ')';
+    }
+
+    function updateTelemetry(sys) {
+      if (!sys) return;
+      document.getElementById('meta-uptime').textContent = 'Uptime ' + formatUptime(sys.uptimeSec);
+
+      const cpu = sys.cpu || {};
+      const sysPct = Number(cpu.systemPercent || 0);
+      const procPct = Number(cpu.processPercent || 0);
+      const procCorePct = Number(cpu.processSingleCorePercent || 0);
+
+      document.getElementById('sys-cpu-val').textContent = sysPct.toFixed(1) + '%';
+      document.getElementById('sys-cpu-sub').textContent =
+        (cpu.cores || 1) + ' cores · load ' + Number(cpu.loadAvg1m || 0).toFixed(2);
+      applySeverity(
+        document.getElementById('sys-cpu-state'),
+        document.getElementById('sys-cpu-bar'),
+        sysPct
+      );
+
+      document.getElementById('proc-cpu-val').textContent = procPct.toFixed(1) + '%';
+      document.getElementById('proc-cpu-sub').textContent =
+        procCorePct.toFixed(1) + '% single-core eq.';
+      applySeverity(
+        document.getElementById('proc-cpu-state'),
+        document.getElementById('proc-cpu-bar'),
+        procPct
+      );
+
+      const mem = sys.memory || {};
+      const sysMem = mem.system || {};
+      const procMem = mem.process || {};
+      const memPct = Number(sysMem.usedPercent || 0);
+
+      document.getElementById('sys-mem-val').textContent = memPct.toFixed(1) + '%';
+      document.getElementById('sys-mem-sub').textContent =
+        (sysMem.usedMB || 0) + ' / ' + (sysMem.totalMB || 0) + ' MB used';
+      applySeverity(
+        document.getElementById('sys-mem-state'),
+        document.getElementById('sys-mem-bar'),
+        memPct
+      );
+
+      const rssMB = Number(procMem.rssMB || 0);
+      const rssPct = Number(procMem.rssOfSystemPercent || 0);
+      document.getElementById('proc-mem-val').textContent = rssMB.toFixed(0) + ' MB';
+      document.getElementById('proc-mem-sub').textContent =
+        'Main heap ' + Number(procMem.heapUsedMB || 0).toFixed(1) + ' / ' + Number(procMem.heapTotalMB || 0).toFixed(1) + ' MB';
+      applySeverity(
+        document.getElementById('proc-mem-state'),
+        document.getElementById('proc-mem-bar'),
+        rssPct
+      );
+    }
+
     async function refresh() {
+      const errBanner = document.getElementById('error-banner');
       try {
         const res = await fetch('/api/status');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
+        errBanner.style.display = 'none';
+
+        updateTelemetry(data.system);
+
+        const bots = data.bots || [];
+        const spawnedCount = bots.filter((b) => b.status === 'spawned').length;
+        document.getElementById('meta-workers').textContent =
+          spawnedCount + '/' + bots.length + ' spawned';
+
         const tbody = document.getElementById('bots-body');
         tbody.innerHTML = '';
 
-        if (!data.bots || data.bots.length === 0) {
+        if (bots.length === 0) {
           const row = document.createElement('tr');
           const cell = document.createElement('td');
-          cell.colSpan = 6;
+          cell.colSpan = 8;
           cell.textContent = 'Spawning bot workers...';
           row.appendChild(cell);
           tbody.appendChild(row);
           return;
         }
 
-        for (const bot of data.bots) {
+        for (const bot of bots) {
           const row = document.createElement('tr');
-          row.appendChild(createCell(bot.username));
+          const statusCls = bot.status === 'spawned'
+            ? 'state-ok'
+            : (bot.status === 'error' || bot.status === 'kicked' || bot.status === 'exited')
+              ? 'state-err'
+              : 'state-warn';
+          const updatedTime = bot.updatedAt ? new Date(bot.updatedAt).toLocaleTimeString() : '--';
+          const cpuText = typeof bot.cpuPercent === 'number' ? bot.cpuPercent.toFixed(1) + '%' : '--';
+          const heapText = bot.heapUsedMB > 0 ? bot.heapUsedMB.toFixed(1) + ' MB' : '--';
+
+          row.appendChild(createCell(bot.username, 'mono'));
           row.appendChild(createCell(bot.strategy));
-          row.appendChild(createCell(bot.status));
-          row.appendChild(createCell(bot.lastEvent));
-          row.appendChild(createCell(bot.reconnectAttempts));
-          row.appendChild(createCell(bot.updatedAt));
+          row.appendChild(createCell(bot.status, statusCls));
+          row.appendChild(createCell(cpuText, 'num'));
+          row.appendChild(createCell(heapText, 'num'));
+          row.appendChild(createCell(bot.lastEvent, 'truncate'));
+          row.appendChild(createCell(bot.reconnectAttempts, 'num'));
+          row.appendChild(createCell(updatedTime, 'num'));
           tbody.appendChild(row);
         }
       } catch (err) {
-        console.error(err);
+        errBanner.textContent = 'Unable to refresh worker status (' + (err.message || err) + ').';
+        errBanner.style.display = 'block';
       }
     }
 
@@ -334,6 +826,7 @@ const server = http.createServer((req, res) => {
       server: config.server,
       botsConfig: config.bots,
       optimizations: config.Optimizations,
+      system: getSystemTelemetry(),
       bots: bots.map((b) => b.toJSON()),
     }));
     return;

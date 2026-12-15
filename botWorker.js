@@ -84,6 +84,19 @@ function initBot() {
 
   postStatus('botReady', { username });
 
+  const emitWorkerMetrics = () => {
+    const mem = process.memoryUsage();
+    postStatus('metrics', {
+      username,
+      heapUsedMB: Number((mem.heapUsed / 1048576).toFixed(1)),
+      heapTotalMB: Number((mem.heapTotal / 1048576).toFixed(1)),
+      pingMs: typeof bot.player?.ping === 'number' ? bot.player.ping : null,
+    });
+  };
+  emitWorkerMetrics();
+  const metricsTimer = setInterval(emitWorkerMetrics, 2000);
+  if (typeof metricsTimer.unref === 'function') metricsTimer.unref();
+
   bot.once('spawn', () => {
     postStatus('spawn', { username });
 
@@ -175,6 +188,14 @@ function initBot() {
         if (totalVitality < 30) {
           bot.utils.eatGap();
         }
+      }
+    });
+
+    bot.on('forcedMove', () => {
+      if (bot.combat?.debugMode) {
+        const p = bot.entity?.position;
+        const posStr = p ? `${p.x.toFixed(2)},${p.y.toFixed(2)},${p.z.toFixed(2)}` : '?';
+        bot.combat.debugLog('PHYSICS', `forcedMove pos=${posStr} colH=${Boolean(bot.entity?.isCollidedHorizontally)} onGround=${Boolean(bot.entity?.onGround)}`);
       }
     });
   });

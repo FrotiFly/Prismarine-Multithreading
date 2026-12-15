@@ -33,8 +33,10 @@ class CombatAI {
     this.lastRecoveryCheckAt = 0;
     this.lastOffhandCheckAt = 0;
 
-    // Opponent pattern & style logging
+    // Opponent pattern & style logging (sliding 10s window + lifetime fallback)
     this.opponentAttackTimestamps = [];
+    this.recentOpponentEvents = [];
+    this.lastEventAtByType = new Map();
     this.opponentEstimatedCooldown = 625;
     this.opponentStyle = 'unknown';
     this.opponentCritAttempts = 0;
@@ -48,13 +50,29 @@ class CombatAI {
     this.opponentLastOnGround = true;
     this.opponentJumpResetAt = 0;
 
-    // Live reinforcement & deflection punish state
+    // Live reinforcement, rolling bucket bandits & mirror-match breaking
     this.adaptationStage = 0;
     this.adaptedCounter = 'combo_dcrit_mastery';
     this.lastActionTag = 'combo_sprint';
     this.tradesWon = 0;
     this.tradesLost = 0;
     this.techStats = new Map();
+    this.recentTradeLog = [];
+    this.bucketStats = {
+      fast_trade: { wins: 0, losses: 0 },
+      delayed_combo: { wins: 0, losses: 0 },
+      crit_chain: { wins: 0, losses: 0 },
+      deflect_strafe: { wins: 0, losses: 0 },
+    };
+    this.tradeEventsSinceDecay = 0;
+    this.critSuppressionUntil = 0;
+    this.groundedSuppressionUntil = 0;
+    this.whiffBaitUntil = 0;
+    this.lastWhiffBaitArmAt = 0;
+    this.mirrorDetected = false;
+    this.mutualSwingSyncCount = 0;
+    this.tempoMixupPhase = 0;
+    this.lastTempoRotateAt = 0;
     this.deflectAttempts = 0;
     this.deflectSuccesses = 0;
     this.deflectPunishUntil = 0;
@@ -70,6 +88,10 @@ class CombatAI {
     this.swordState = 'ENGAGE_NEUTRAL';
     this.flyoutUntil = 0;
     this.flyoutStartedAt = 0;
+    this.lastFlyoutEndedAt = 0;
+    this.lastFlyoutHadCrit = false;
+    this.quickComboUntil = 0;
+    this.quickComboStartHits = 0;
     this.spacingResetUntil = 0;
     this.lastSpacingResetAt = 0;
 
@@ -108,11 +130,15 @@ class CombatAI {
   setBotIdentity(botIndex = 0) {
     this.botIndex = Number(botIndex) || 0;
     this.weights = this.createInitialWeights(this.botIndex);
+    this.tempoMixupPhase = this.botIndex % 3;
   }
 
   resetOpponentLog() {
     this.weights = this.createInitialWeights(this.botIndex);
     this.opponentAttackTimestamps = [];
+    this.recentOpponentEvents = [];
+    this.lastEventAtByType.clear();
+    this.opponentEstimatedCooldown = 625;
     this.opponentStyle = 'unknown';
     this.opponentCritAttempts = 0;
     this.opponentConsecutiveCrits = 0;
@@ -128,6 +154,22 @@ class CombatAI {
     this.tradesWon = 0;
     this.tradesLost = 0;
     this.techStats.clear();
+    this.recentTradeLog = [];
+    this.bucketStats = {
+      fast_trade: { wins: 0, losses: 0 },
+      delayed_combo: { wins: 0, losses: 0 },
+      crit_chain: { wins: 0, losses: 0 },
+      deflect_strafe: { wins: 0, losses: 0 },
+    };
+    this.tradeEventsSinceDecay = 0;
+    this.critSuppressionUntil = 0;
+    this.groundedSuppressionUntil = 0;
+    this.whiffBaitUntil = 0;
+    this.lastWhiffBaitArmAt = 0;
+    this.mirrorDetected = false;
+    this.mutualSwingSyncCount = 0;
+    this.tempoMixupPhase = this.botIndex % 3;
+    this.lastTempoRotateAt = 0;
     this.deflectAttempts = 0;
     this.deflectSuccesses = 0;
     this.deflectPunishUntil = 0;
@@ -137,6 +179,10 @@ class CombatAI {
     this.swordState = 'ENGAGE_NEUTRAL';
     this.flyoutUntil = 0;
     this.flyoutStartedAt = 0;
+    this.lastFlyoutEndedAt = 0;
+    this.lastFlyoutHadCrit = false;
+    this.quickComboUntil = 0;
+    this.quickComboStartHits = 0;
     this.spacingResetUntil = 0;
     this.lastSpacingResetAt = 0;
     this.trackedTargetName = '';
@@ -152,14 +198,97 @@ class CombatAI {
     this.weights[key] = clamp(this.weights[key] + delta, min, max);
   }
 
-  recordTradeOutcome(won, actionTag = this.lastActionTag, wasCritHit = false) {
+  getActionBucket(tag, wasCritHit = false) {
+    if (
+      wasCritHit ||
+      tag === 'lunge_dcrit' ||
+      tag === 'strafe_dcrit' ||
+      tag === 'strafe_flyout_crit' ||
+      tag === 'flyout_crit' ||
+      tag === 'flyout_lunge_uppercut' ||
+      tag === 'double_crit' ||
+      tag === 'dcrit_backstab' ||
+      tag === 'p_crit' ||
+      tag === 'nokb_crit' ||
+      tag === 'uppercut' ||
+      tag === 'agro_crit_spam' ||
+      tag === 'crit'
+    ) {
+      return 'crit_chain';
+    }
+    if (tag === 'delayed_sprint' || tag === 'sprint_sweep') {
+      return 'delayed_combo';
+    }
+    if (
+      tag === 'sidesweep' ||
+      tag === 'backsweep' ||
+      tag === 's_hold_deflect' ||
+      tag === 'deflect_punish' ||
+      tag === 'reverse_deflect' ||
+      tag === 'whiff_bait'
+    ) {
+      return 'deflect_strafe';
+    }
+    return 'fast_trade';
+  }
+
+  getBucketPerf(bucket) {
+    const now = Date.now();
+    let wins = 0;
+    let losses = 0;
+    for (const entry of this.recentTradeLog) {
+      if (now - entry.at <= 9000 && entry.bucket === bucket) {
+        if (entry.won) wins += 1;
+        else losses += 1;
+      }
+    }
+    const stat = this.bucketStats[bucket];
+    if (stat) {
+      wins += stat.wins * 0.4;
+      losses += stat.losses * 0.4;
+    }
+    const total = wins + losses;
+    return { total, rate: total >= 1.5 ? wins / total : 0.5 };
+  }
+
+  pushOpponentEvent(type, now = Date.now(), throttleMs = 0) {
+    if (throttleMs > 0) {
+      const prevAt = this.lastEventAtByType.get(type) || 0;
+      if (now - prevAt < throttleMs) return;
+      this.lastEventAtByType.set(type, now);
+    }
+    this.recentOpponentEvents.push({ at: now, type });
+    if (this.recentOpponentEvents.length > 40) {
+      this.recentOpponentEvents.shift();
+    }
+  }
+
+  recordTradeOutcome(won, actionTag = this.lastActionTag, wasCritHit = false, meta = {}) {
+    const now = Date.now();
     const tag = actionTag || 'combo_sprint';
     const stat = this.techStats.get(tag) || { wins: 0, losses: 0 };
+    const bucket = this.getActionBucket(tag, wasCritHit);
+    const botAirborne = Boolean(meta.botWasAirborne);
+    const enemyAirborne = Boolean(meta.enemyWasAirborne);
+
+    this.tradeEventsSinceDecay += 1;
+    if (this.tradeEventsSinceDecay >= 4) {
+      this.tradeEventsSinceDecay = 0;
+      for (const s of this.techStats.values()) {
+        s.wins *= 0.80;
+        s.losses *= 0.80;
+      }
+      for (const b of Object.values(this.bucketStats)) {
+        b.wins *= 0.80;
+        b.losses *= 0.80;
+      }
+    }
+
     if (won) {
       this.tradesWon += 1;
       stat.wins += 1;
+      if (this.bucketStats[bucket]) this.bucketStats[bucket].wins += 1;
       this.consecutiveFastCrits = wasCritHit ? this.consecutiveFastCrits + 1 : 0;
-      const now = Date.now();
       const estDmg = wasCritHit ? 4.4 : 2.8;
       this.targetEstimatedHp = clamp(this.targetEstimatedHp - estDmg, 0.5, 20);
       this.recentDamageEvents.push({ at: now, dmg: estDmg });
@@ -167,76 +296,109 @@ class CombatAI {
     } else {
       this.tradesLost += 1;
       stat.losses += 1;
+      if (this.bucketStats[bucket]) this.bucketStats[bucket].losses += 1;
       this.consecutiveFastCrits = 0;
     }
     this.techStats.set(tag, stat);
 
+    this.recentTradeLog.push({ at: now, won, bucket, botAirborne, enemyAirborne, actionTag: tag });
+    this.recentTradeLog = this.recentTradeLog.filter((e) => now - e.at <= 10000).slice(-12);
+
+    // Fast Rolling Counter-Adaptation (< 2 seconds / 2 hits): pivot immediately when airborne or grounded pattern loses!
+    const recentWindow = this.recentTradeLog.filter((e) => now - e.at <= 4500);
+    const airborneLosses = recentWindow.filter((e) => !e.won && e.botAirborne).length;
+    const groundedLosses = recentWindow.filter((e) => !e.won && !e.botAirborne).length;
+    const critWins = recentWindow.filter((e) => e.won && e.bucket === 'crit_chain').length;
+
+    if (airborneLosses >= 2) {
+      this.critSuppressionUntil = Math.max(this.critSuppressionUntil, now + 3200);
+      this.nudgeWeight('critAggro', -0.10);
+      this.nudgeWeight('doubleCrit', -0.10);
+      this.nudgeWeight('deflect', 0.09);
+      this.nudgeWeight('pickHit', 0.08);
+      this.nudgeWeight('sidesweep', 0.08);
+    } else if (critWins >= 2) {
+      this.critSuppressionUntil = 0;
+    }
+
+    if (groundedLosses >= 2 && airborneLosses === 0) {
+      this.groundedSuppressionUntil = Math.max(this.groundedSuppressionUntil, now + 2600);
+      this.nudgeWeight('lungeDCrit', 0.08);
+      this.nudgeWeight('pCrit', 0.08);
+      this.nudgeWeight('uppercut', 0.08);
+      this.nudgeWeight('sidesweep', 0.08);
+      if (now - this.lastTempoRotateAt > 1100) {
+        this.tempoMixupPhase = (this.tempoMixupPhase + 1) % 3;
+        this.lastTempoRotateAt = now;
+      }
+    }
+
     if (won) {
       if (tag === 'lunge_dcrit' || tag === 'double_crit') {
-        this.nudgeWeight('lungeDCrit', 0.06);
-        this.nudgeWeight('doubleCrit', 0.06);
-        this.nudgeWeight('comboToCrit', 0.04);
+        this.nudgeWeight('lungeDCrit', 0.07);
+        this.nudgeWeight('doubleCrit', 0.07);
+        this.nudgeWeight('comboToCrit', 0.05);
         this.nudgeWeight('straightLine', 0.05);
       } else if (tag === 'dcrit_backstab') {
-        this.nudgeWeight('dCritBackStab', 0.07);
-        this.nudgeWeight('doubleCrit', 0.05);
-      } else if (tag === 's_hold_deflect' || tag === 'deflect_punish') {
-        this.nudgeWeight('deflect', 0.06);
-        this.nudgeWeight('sHoldDeflect', 0.06);
+        this.nudgeWeight('dCritBackStab', 0.08);
+        this.nudgeWeight('doubleCrit', 0.06);
+      } else if (tag === 's_hold_deflect' || tag === 'deflect_punish' || tag === 'whiff_bait') {
+        this.nudgeWeight('deflect', 0.07);
+        this.nudgeWeight('sHoldDeflect', 0.07);
         this.nudgeWeight('strafe', 0.05);
       } else if (tag === 'three_blocker') {
         this.nudgeWeight('straightLine', 0.06);
         this.nudgeWeight('comboToCrit', 0.04);
-      } else if (tag === 'crit') {
-        this.nudgeWeight('critAggro', 0.05);
-        this.nudgeWeight('comboToCrit', 0.04);
+      } else if (tag === 'crit' || tag === 'agro_crit_spam') {
+        this.nudgeWeight('critAggro', 0.06);
+        this.nudgeWeight('comboToCrit', 0.05);
       } else if (tag === 'nokb_crit') {
-        this.nudgeWeight('noKBCrit', 0.07);
+        this.nudgeWeight('noKBCrit', 0.08);
         this.nudgeWeight('straightLine', 0.04);
       } else if (tag === 'p_crit') {
-        this.nudgeWeight('pCrit', 0.08);
+        this.nudgeWeight('pCrit', 0.09);
       } else if (tag === 'uppercut') {
-        this.nudgeWeight('uppercut', 0.07);
+        this.nudgeWeight('uppercut', 0.08);
       } else if (tag === 'sidesweep') {
-        this.nudgeWeight('sidesweep', 0.08);
+        this.nudgeWeight('sidesweep', 0.09);
         this.nudgeWeight('strafe', 0.06);
       } else if (tag === 'backsweep') {
-        this.nudgeWeight('backsweep', 0.08);
+        this.nudgeWeight('backsweep', 0.09);
         this.nudgeWeight('strafe', 0.05);
       } else if (tag === 'falling_sprint') {
-        this.nudgeWeight('fallingSprintHit', 0.08);
+        this.nudgeWeight('fallingSprintHit', 0.09);
       } else if (tag === 'pick_hit') {
-        this.nudgeWeight('pickHit', 0.07);
+        this.nudgeWeight('pickHit', 0.08);
       } else {
-        this.nudgeWeight('comboToCrit', 0.04);
-        this.nudgeWeight('lungeDCrit', 0.03);
+        this.nudgeWeight('comboToCrit', 0.05);
+        this.nudgeWeight('lungeDCrit', 0.04);
         this.nudgeWeight('straightLine', 0.04);
       }
       return;
     }
 
-    // Out-traded -> adapt weights toward deflections & angle-breaking D-Crits without breaking straight-line speed!
+    // Out-traded -> fast counter-weight shift within 1-2 losses
     if (tag === 'lunge_dcrit' || tag === 'double_crit' || tag === 'crit') {
-      this.nudgeWeight('deflect', 0.06);
-      this.nudgeWeight('sHoldDeflect', 0.05);
-      this.nudgeWeight('dCritBackStab', 0.05);
-      this.nudgeWeight('sidesweep', 0.04);
-      this.nudgeWeight('strafe', 0.02, 0.20, 0.62);
+      this.nudgeWeight('deflect', 0.08);
+      this.nudgeWeight('sHoldDeflect', 0.07);
+      this.nudgeWeight('dCritBackStab', 0.06);
+      this.nudgeWeight('sidesweep', 0.06);
+      this.nudgeWeight('strafe', 0.03, 0.20, 0.62);
     } else if (tag === 'nokb_crit') {
-      this.nudgeWeight('noKBCrit', -0.06);
-      this.nudgeWeight('sidesweep', 0.05);
-      this.nudgeWeight('sHoldDeflect', 0.05);
-      this.nudgeWeight('deflect', 0.06);
-      this.nudgeWeight('strafe', 0.02, 0.20, 0.62);
-    } else if (tag === 'combo_sprint' || tag === 'three_blocker') {
-      this.nudgeWeight('deflect', 0.06);
-      this.nudgeWeight('sidesweep', 0.04);
-      this.nudgeWeight('pickHit', 0.08);
-      this.nudgeWeight('lungeDCrit', 0.05);
-      this.nudgeWeight('strafe', 0.02, 0.20, 0.62);
+      this.nudgeWeight('noKBCrit', -0.08);
+      this.nudgeWeight('sidesweep', 0.07);
+      this.nudgeWeight('sHoldDeflect', 0.07);
+      this.nudgeWeight('deflect', 0.08);
+      this.nudgeWeight('strafe', 0.03, 0.20, 0.62);
+    } else if (tag === 'combo_sprint' || tag === 'three_blocker' || tag === 'delayed_sprint') {
+      this.nudgeWeight('deflect', 0.08);
+      this.nudgeWeight('sidesweep', 0.07);
+      this.nudgeWeight('pickHit', 0.09);
+      this.nudgeWeight('lungeDCrit', 0.07);
+      this.nudgeWeight('strafe', 0.03, 0.20, 0.62);
     } else {
-      this.nudgeWeight('deflect', 0.06);
-      this.nudgeWeight('pickHit', 0.07);
+      this.nudgeWeight('deflect', 0.08);
+      this.nudgeWeight('pickHit', 0.08);
       this.nudgeWeight('straightLine', 0.04, 0.78, 0.98);
     }
   }
@@ -249,6 +411,10 @@ class CombatAI {
       this.opponentAttackTimestamps.shift();
     }
 
+    if (this.combat?.lastAttackAt > 0 && Math.abs(now - this.combat.lastAttackAt) <= 95) {
+      this.mutualSwingSyncCount += 1;
+    }
+
     const enemyWeaponName = targetEntity?.equipment?.[0]?.name || targetEntity?.heldItem?.name;
     if (enemyWeaponName && this.combat?.getWeaponStats) {
       const stats = this.combat.getWeaponStats(enemyWeaponName);
@@ -259,152 +425,196 @@ class CombatAI {
       const len = this.opponentAttackTimestamps.length;
       const delta = this.opponentAttackTimestamps[len - 1] - this.opponentAttackTimestamps[len - 2];
       if (delta >= 250 && delta <= 1700) {
-        this.opponentEstimatedCooldown = Math.round(this.opponentEstimatedCooldown * 0.6 + delta * 0.4);
+        this.opponentEstimatedCooldown = Math.round(this.opponentEstimatedCooldown * 0.55 + delta * 0.45);
       }
     }
 
     if (targetEntity) {
-      const vy = targetEntity.velocity?.y ?? 0;
-      const horiz = Math.hypot(targetEntity.velocity?.x ?? 0, targetEntity.velocity?.z ?? 0);
-      if (!targetEntity.onGround && vy < -0.07) {
+      const trackedVel = this.combat?.trackedTargetVel;
+      const vy = trackedVel ? trackedVel.y : (targetEntity.velocity?.y ?? 0);
+      const horiz = trackedVel
+        ? Math.hypot(trackedVel.x, trackedVel.z)
+        : Math.hypot(targetEntity.velocity?.x ?? 0, targetEntity.velocity?.z ?? 0);
+      const airborne = this.combat?.targetAirborneTicks > 0 || !targetEntity.onGround;
+      if (airborne && vy < -0.06) {
         this.opponentCritAttempts += 1;
         this.opponentConsecutiveCrits += 1;
+        this.pushOpponentEvent('crit', now);
         if (horiz >= 0.13) {
           this.opponentNoKBCrits += 1;
+          this.pushOpponentEvent('nokb_crit', now);
         }
       } else {
         this.opponentConsecutiveCrits = 0;
         this.opponentSprintHits += 1;
+        this.pushOpponentEvent('sprint', now);
       }
     }
 
-    // If we were actively deflecting when they swung, check in 150ms if we dodged it cleanly!
+    // If we were actively deflecting when they swung, check in 140ms if we dodged it cleanly!
     if (
       this.combat.mode === 'deflect' ||
       now < this.combat.sHoldDeflectUntil ||
+      now < this.whiffBaitUntil ||
       this.combat.reverseDeflectWindow
     ) {
       this.lastDeflectSwingSeenAt = now;
       this.pendingDeflectCheckAt = now + 140;
     }
 
-    this.classifyOpponentStyle();
+    this.classifyOpponentStyle(now);
   }
 
   observeOpponentPhysics(ctx) {
     const te = ctx.targetEntity;
     if (!te) return;
 
-    // Confirm successful deflection if opponent swung during our deflect and missed us!
+    // Confirm successful deflection if opponent swung during our deflect/whiff-bait and missed us!
     if (this.pendingDeflectCheckAt > 0 && ctx.now >= this.pendingDeflectCheckAt) {
       this.pendingDeflectCheckAt = 0;
       if (this.combat.lastHurtAt < this.lastDeflectSwingSeenAt - 20) {
         this.deflectSuccesses += 1;
         this.deflectPunishUntil = ctx.now + 750; // Immediate punish window: Lunge into D-Crit / Backstab!
-        this.nudgeWeight('deflect', 0.05);
+        this.nudgeWeight('deflect', 0.06);
       }
     }
 
+    const targetOnGround = typeof ctx.targetOnGround === 'boolean' ? ctx.targetOnGround : Boolean(te.onGround);
+    const targetVelY = typeof ctx.targetVelY === 'number' ? ctx.targetVelY : (te.velocity?.y ?? 0);
+
     if (
       this.opponentLastOnGround &&
-      !te.onGround &&
-      (te.velocity?.y ?? 0) > 0.3 &&
-      ctx.now - this.combat.lastTargetHurtAt < 250
+      !targetOnGround &&
+      targetVelY > 0.22 &&
+      ctx.now - this.combat.lastTargetHurtAt < 280
     ) {
       this.opponentJumpResetDetected = true;
       this.opponentJumpResetAt = ctx.now;
+      this.pushOpponentEvent('jump_reset', ctx.now, 280);
     } else if (ctx.now - this.opponentJumpResetAt > 2500) {
       this.opponentJumpResetDetected = false;
     }
-    this.opponentLastOnGround = Boolean(te.onGround);
+    this.opponentLastOnGround = targetOnGround;
 
-    if (ctx.targetShielding) this.opponentShieldUseCount += 1;
+    if (ctx.targetShielding) {
+      this.opponentShieldUseCount += 1;
+      this.pushOpponentEvent('shield', ctx.now, 260);
+    }
     if (ctx.targetRetreating && ctx.distance > 2.65 && ctx.distance < 4.5) {
       this.opponentBackoutCount += 1;
+      this.pushOpponentEvent('backout', ctx.now, 260);
     }
-    if (!te.onGround && (te.velocity?.y ?? 0) < -0.07 && ctx.targetRetreating) {
+    if (!targetOnGround && targetVelY < -0.06 && ctx.targetRetreating) {
       this.opponentSCritCount += 1;
+      this.pushOpponentEvent('scrit', ctx.now, 260);
     }
 
-    if (ctx.now - this.lastCounterCheckAt > 650) {
+    if (ctx.now - this.lastCounterCheckAt > 350) {
       this.lastCounterCheckAt = ctx.now;
-      this.classifyOpponentStyle();
+      this.classifyOpponentStyle(ctx.now);
       this.updateDynamicAdaptation(ctx);
     }
   }
 
-  classifyOpponentStyle() {
-    if (this.opponentShieldUseCount >= 4) {
+  classifyOpponentStyle(now = Date.now()) {
+    this.recentOpponentEvents = this.recentOpponentEvents.filter((e) => now - e.at <= 10000);
+    const counts = { crit: 0, nokb_crit: 0, sprint: 0, scrit: 0, shield: 0, backout: 0, jump_reset: 0 };
+    for (const e of this.recentOpponentEvents) {
+      if (counts[e.type] !== undefined) counts[e.type] += 1;
+    }
+
+    if (counts.shield >= 2 || this.opponentShieldUseCount >= 4) {
       this.opponentStyle = 'shield_turtle';
-    } else if (this.opponentSCritCount >= 3) {
+    } else if (counts.scrit >= 2 || this.opponentSCritCount >= 3) {
       this.opponentStyle = 'scritter';
-    } else if (this.opponentNoKBCrits >= 3) {
+    } else if (counts.nokb_crit >= 2 || this.opponentNoKBCrits >= 3) {
       this.opponentStyle = 'nokb_brawler';
-    } else if (this.opponentCritAttempts >= 3 && this.opponentConsecutiveCrits >= 2) {
+    } else if (counts.crit >= 2 || (this.opponentCritAttempts >= 3 && this.opponentConsecutiveCrits >= 2)) {
       this.opponentStyle = 'crit_spammer';
-    } else if (this.opponentBackoutCount >= 5) {
+    } else if (counts.backout >= 3 || this.opponentBackoutCount >= 5) {
       this.opponentStyle = 'baiter';
-    } else if (this.opponentSprintHits >= 4 && this.combat.consecutiveHitsTaken >= 2) {
+    } else if (counts.sprint >= 2 && (this.combat.consecutiveHitsTaken >= 1 || this.tradesLost > this.tradesWon)) {
       this.opponentStyle = 'combo_player';
-    } else if (this.opponentAttackTimestamps.length >= 2) {
+    } else if (this.recentOpponentEvents.length >= 2 || this.opponentAttackTimestamps.length >= 2) {
       this.opponentStyle = 'aggressive';
     } else {
       this.opponentStyle = 'unknown';
     }
+
+    const recentLosingOrEven = this.tradesLost >= 2 && this.tradesWon <= this.tradesLost + 1;
+    this.mirrorDetected = Boolean(
+      (this.opponentEstimatedCooldown >= 560 &&
+        this.opponentEstimatedCooldown <= 680 &&
+        (this.mutualSwingSyncCount >= 2 || (counts.jump_reset >= 1 && (recentLosingOrEven || this.combat.consecutiveHitsTaken >= 1))))
+    );
   }
 
   updateDynamicAdaptation(ctx) {
     const balance = this.combat.recentTradeBalance || 0;
-    const hardLosing = this.combat.consecutiveHitsTaken >= 3 || balance <= -3;
-    const losing = this.combat.consecutiveHitsTaken >= 2 || balance <= -1;
+    const hardLosing = this.combat.consecutiveHitsTaken >= 2 || balance <= -2;
+    const losing = this.combat.consecutiveHitsTaken >= 1 || balance <= -1 || this.mirrorDetected;
     this.adaptationStage = hardLosing ? 2 : (losing || this.opponentStyle !== 'unknown' ? 1 : 0);
+
+    if (ctx.now - this.lastTempoRotateAt > 1800 && losing) {
+      this.tempoMixupPhase = (this.tempoMixupPhase + 1) % 3;
+      this.lastTempoRotateAt = ctx.now;
+    }
+
+    if (ctx.now < this.critSuppressionUntil) {
+      this.adaptedCounter = 'grounded_anti_air_combo';
+      return;
+    }
+    if (this.mirrorDetected) {
+      const mirrorLabels = ['mirror_whiff_bait', 'mirror_angle_delay', 'mirror_crit_break'];
+      this.adaptedCounter = mirrorLabels[this.tempoMixupPhase % 3];
+    }
 
     switch (this.opponentStyle) {
       case 'crit_spammer':
         this.nudgeWeight('deflect', 0.08);
         this.nudgeWeight('sHoldDeflect', 0.08);
-        this.nudgeWeight('pCrit', 0.06);
+        this.nudgeWeight('pCrit', 0.07);
         this.nudgeWeight('dCritBackStab', 0.06);
         if (ctx.isHighPing) this.nudgeWeight('fallingSprintHit', 0.08);
         else this.nudgeWeight('backsweep', 0.08);
-        this.adaptedCounter = 'deflect_into_dcrit';
+        if (!this.mirrorDetected) this.adaptedCounter = 'deflect_into_dcrit';
         break;
       case 'scritter':
         this.nudgeWeight('lungeDCrit', 0.08);
         this.nudgeWeight('pCrit', 0.09);
         this.nudgeWeight('noKBCrit', 0.07);
-        this.nudgeWeight('uppercut', 0.07);
-        this.adaptedCounter = 'lunge_dcrit_crush';
+        this.nudgeWeight('uppercut', 0.08);
+        if (!this.mirrorDetected) this.adaptedCounter = 'lunge_dcrit_crush';
         break;
       case 'nokb_brawler':
         this.nudgeWeight('sidesweep', 0.09);
         this.nudgeWeight('dCritBackStab', 0.08);
-        this.nudgeWeight('sHoldDeflect', 0.07);
-        this.nudgeWeight('deflect', 0.07);
-        this.adaptedCounter = 'sidesweep_dcrit_backstab';
+        this.nudgeWeight('sHoldDeflect', 0.08);
+        this.nudgeWeight('deflect', 0.08);
+        if (!this.mirrorDetected) this.adaptedCounter = 'sidesweep_dcrit_backstab';
         break;
       case 'combo_player':
         this.nudgeWeight('deflect', 0.08);
-        this.nudgeWeight('pickHit', 0.08);
-        this.nudgeWeight('sidesweep', 0.07);
-        this.nudgeWeight('lungeDCrit', 0.06);
-        this.adaptedCounter = 'deflect_steal_combo';
+        this.nudgeWeight('pickHit', 0.09);
+        this.nudgeWeight('sidesweep', 0.08);
+        this.nudgeWeight('lungeDCrit', 0.07);
+        if (!this.mirrorDetected) this.adaptedCounter = 'deflect_steal_combo';
         break;
       case 'baiter':
         this.nudgeWeight('fallingSprintHit', 0.09);
         this.nudgeWeight('followupSweep', 0.08);
-        this.nudgeWeight('lungeDCrit', 0.07);
-        this.adaptedCounter = 'lunge_falling_sprint_dcrit';
+        this.nudgeWeight('lungeDCrit', 0.08);
+        if (!this.mirrorDetected) this.adaptedCounter = 'lunge_falling_sprint_dcrit';
         break;
       case 'shield_turtle':
         this.nudgeWeight('dCritBackStab', 0.09);
         this.nudgeWeight('doubleCrit', 0.08);
-        this.adaptedCounter = 'axe_flank_backstab';
+        if (!this.mirrorDetected) this.adaptedCounter = 'axe_flank_backstab';
         break;
       default:
-        this.nudgeWeight('comboToCrit', 0.03);
-        this.nudgeWeight('lungeDCrit', 0.03);
-        this.adaptedCounter = 'combo_dcrit_mastery';
+        this.nudgeWeight('comboToCrit', 0.04);
+        this.nudgeWeight('lungeDCrit', 0.04);
+        if (!this.mirrorDetected) this.adaptedCounter = 'combo_dcrit_mastery';
         break;
     }
   }
@@ -413,8 +623,8 @@ class CombatAI {
     this.targetShieldDisabledUntil = Date.now() + durationMs;
   }
 
-  isTargetRetreating(botPos, targetEntity) {
-    const vel = targetEntity?.velocity;
+  isTargetRetreating(botPos, targetEntity, velOverride = null) {
+    const vel = velOverride || targetEntity?.velocity;
     const tPos = targetEntity?.position;
     if (!botPos || !tPos || !vel) return false;
 
@@ -423,11 +633,11 @@ class CombatAI {
     const len = Math.hypot(toTargetX, toTargetZ);
     if (len < 0.01 || Math.hypot(vel.x, vel.z) < 0.05) return false;
 
-    return (vel.x * toTargetX + vel.z * toTargetZ) / len > 0.08;
+    return (vel.x * toTargetX + vel.z * toTargetZ) / len > 0.07;
   }
 
-  isTargetApproaching(botPos, targetEntity) {
-    const vel = targetEntity?.velocity;
+  isTargetApproaching(botPos, targetEntity, velOverride = null) {
+    const vel = velOverride || targetEntity?.velocity;
     const tPos = targetEntity?.position;
     if (!botPos || !tPos || !vel) return false;
 
@@ -436,7 +646,7 @@ class CombatAI {
     const len = Math.hypot(toBotX, toBotZ);
     if (len < 0.01) return false;
 
-    return (vel.x * toBotX + vel.z * toBotZ) / len > 0.08;
+    return (vel.x * toBotX + vel.z * toBotZ) / len > 0.07;
   }
 
   isTargetFacingAway(botPos, targetEntity) {
@@ -552,54 +762,56 @@ class CombatAI {
   }
 
   getDynamicCycleTargets(ctx, effectiveTargetHp) {
-    const sumTags = (tags) => {
-      let wins = 0;
-      let losses = 0;
-      for (const tag of tags) {
-        const s = this.techStats.get(tag);
-        if (s) {
-          wins += s.wins;
-          losses += s.losses;
-        }
-      }
-      const total = wins + losses;
-      return { total, rate: total >= 2 ? wins / total : 0.5 };
-    };
+    const fastPerf = this.getBucketPerf('fast_trade');
+    const delayPerf = this.getBucketPerf('delayed_combo');
+    const critPerf = this.getBucketPerf('crit_chain');
+    const comboRate = Math.max(fastPerf.rate, delayPerf.rate);
+    const critSuppressed = (ctx.now || Date.now()) < this.critSuppressionUntil;
 
-    const comboPerf = sumTags(['combo_sprint', 'sidesweep', 'pick_hit']);
-    const critPerf = sumTags(['lunge_dcrit', 'dcrit_backstab', 'p_crit', 'nokb_crit', 'agro_crit_spam', 'uppercut']);
-
-    let desiredComboHits = 2;
-    let desiredCritChain = 1;
+    let desiredComboHits = 1;
+    let desiredCritChain = critSuppressed ? 1 : 3;
 
     if (this.opponentStyle === 'combo_player' || this.opponentStyle === 'nokb_brawler') {
       desiredComboHits = 2;
-      desiredCritChain = 1;
+      desiredCritChain = critSuppressed ? 1 : 2;
     } else if (this.opponentStyle === 'crit_spammer') {
-      desiredComboHits = 2;
-      desiredCritChain = 1;
+      desiredComboHits = 1;
+      desiredCritChain = critSuppressed ? 1 : 3;
     } else if (this.opponentStyle === 'scritter' || this.opponentStyle === 'baiter' || this.opponentStyle === 'shield_turtle') {
       desiredComboHits = 1;
-      desiredCritChain = 2;
+      desiredCritChain = critSuppressed ? 1 : 3;
     }
 
-    if (comboPerf.total >= 3 && critPerf.total >= 3) {
-      if (comboPerf.rate > critPerf.rate + 0.14) {
-        desiredComboHits = Math.min(4, desiredComboHits + 1);
-      } else if (critPerf.rate > comboPerf.rate + 0.14) {
-        desiredComboHits = 2;
-        desiredCritChain = 2;
+    if (fastPerf.total >= 2 && critPerf.total >= 2) {
+      if (comboRate > critPerf.rate + 0.14) {
+        desiredComboHits = Math.min(3, desiredComboHits + 1);
+        desiredCritChain = 1;
+      } else if (critPerf.rate > comboRate + 0.12 && !critSuppressed) {
+        desiredComboHits = 1;
+        desiredCritChain = 4;
       }
     }
 
-    // Hurt bot against healthy enemy -> stay disciplined with spacing combos before jumping!
+    // Clean 3-block combo pocket (2.35-3.00 reach while holding combo): ride 2-3 crisp hits before switching back into crit spam!
+    const reachNow = Number.isFinite(ctx.reachDist) ? ctx.reachDist : (ctx.distance ?? 99);
+    if (
+      this.combat.consecutiveHitsLanded >= 1 &&
+      !ctx.recentlyHit &&
+      reachNow >= 2.35 &&
+      reachNow <= 3.00 &&
+      effectiveTargetHp > 8
+    ) {
+      desiredComboHits = Math.max(desiredComboHits, reachNow >= 2.55 ? 3 : 2);
+    }
+
+    // Hurt bot against healthy enemy -> stay disciplined with 2-hit spacing combos before jumping!
     if ((this.bot.health ?? 20) <= 8 && effectiveTargetHp >= 14) {
-      desiredComboHits = Math.max(3, desiredComboHits);
+      desiredComboHits = Math.max(2, desiredComboHits);
       desiredCritChain = 1;
-    } else if (effectiveTargetHp <= 10 && (this.bot.health ?? 20) >= 13) {
-      // Pressing a clear HP lead -> 2-hit combo into double crit finish!
-      desiredComboHits = Math.min(desiredComboHits, 2);
-      desiredCritChain = 2;
+    } else if (effectiveTargetHp <= 10 && (this.bot.health ?? 20) >= 13 && !critSuppressed) {
+      // Pressing a clear HP lead -> 1-hit into max-DPS multi-crit finish!
+      desiredComboHits = 1;
+      desiredCritChain = 4;
     }
 
     return { desiredComboHits, desiredCritChain };
@@ -685,8 +897,8 @@ class CombatAI {
     let deflectPunishActive = now < this.deflectPunishUntil;
 
     const shieldDisabled = now < this.targetShieldDisabledUntil;
-    const targetRetreating = this.isTargetRetreating(ctx.botPos, ctx.targetEntity);
-    const targetApproaching = this.isTargetApproaching(ctx.botPos, ctx.targetEntity);
+    const targetRetreating = this.isTargetRetreating(ctx.botPos, ctx.targetEntity, ctx.targetVel);
+    const targetApproaching = this.isTargetApproaching(ctx.botPos, ctx.targetEntity, ctx.targetVel);
     const targetFacingAway = this.isTargetFacingAway(ctx.botPos, ctx.targetEntity);
     const botHp = this.bot.health ?? 20;
     const targetEatingOrUsing = Boolean(
@@ -697,9 +909,9 @@ class CombatAI {
     const hpLead = botHp - targetHp;
     const targetCornered = this.isTargetNearWall(ctx.botPos, ctx.targetEntity);
 
-    const targetHorizSpeed = ctx.targetEntity?.velocity
-      ? Math.hypot(ctx.targetEntity.velocity.x, ctx.targetEntity.velocity.z)
-      : 0;
+    const targetHorizSpeed = typeof ctx.targetHorizSpeed === 'number'
+      ? ctx.targetHorizSpeed
+      : (ctx.targetEntity?.velocity ? Math.hypot(ctx.targetEntity.velocity.x, ctx.targetEntity.velocity.z) : 0);
     const targetStationary = Boolean(
       ctx.targetEntity &&
       ctx.targetOnGround &&
@@ -785,45 +997,79 @@ class CombatAI {
       reach <= 4.10 &&
       this.combat.consecutiveHitsLanded === 0;
 
-    // === 4-STATE HT1 SWORD STATE MACHINE (with Crisp Anti-Stall Flyout Trade Reset) ===
+    // === 4-STATE HT1 SWORD STATE MACHINE (with Crisp Flyout-Crit & Out-of-Reach Lunge Uppercut Reset) ===
     this.spacingResetUntil = 0;
+    const prevSwordState = this.swordState;
 
-    // Arm crisp Flyout ONLY when trapped in a losing combo or right after a counter-hit with broken momentum & low HP
+    const losingFlyout =
+      (this.combat.consecutiveHitsTaken >= 3 && ctx.cooldownProgress < 0.70 && !ctx.inJumpResetArc) ||
+      (this.combat.consecutiveHitsTaken >= 2 &&
+        !ctx.inJumpResetArc &&
+        ctx.cooldownProgress < 0.68 &&
+        now - this.combat.lastJumpResetAt < 450) ||
+      (this.combat.consecutiveHitsTaken >= 1 &&
+        now - this.combat.lastHitLandedOnTarget < 140 &&
+        hpLead <= -2 &&
+        botHp <= 12 &&
+        !enemyOnCooldown &&
+        reach <= 2.40);
+
+    // Perfect Flyout Opening: enemy hits us off-cooldown & can't follow up cleanly -> strafe-flyout crit or fly past reach -> lunge uppercut!
+    const perfectFlyoutOpening = Boolean(
+      !ctx.backWallBlocked &&
+      !hitOutOfRangeRebound &&
+      !targetEatingOrUsing &&
+      !ctx.inJumpResetArc &&
+      this.combat.consecutiveHitsLanded === 0 &&
+      this.combat.consecutiveHitsTaken >= 1 &&
+      now - this.combat.lastHurtAt < 230 &&
+      reach >= 1.65 &&
+      reach <= 2.88 &&
+      ctx.cooldownProgress >= 0.24 &&
+      ctx.cooldownProgress <= 0.78 &&
+      (enemyOnCooldown || enemyCooldownProgress < 0.78 || !ctx.targetAimingAtMe)
+    );
+
+    // Arm crisp Flyout on losing trades OR clean Perfect Flyout openings
     const canArmFlyout =
-      now - this.flyoutStartedAt >= 1350 &&
+      now - this.flyoutStartedAt >= 1150 &&
       !targetRetreating &&
       !targetFacingAway &&
       !targetLowHp &&
       !ctx.targetInCobweb &&
       !crowd.isOutnumbered &&
-      reach <= 2.75 &&
-      (
-        (this.combat.consecutiveHitsTaken >= 3 && ctx.cooldownProgress < 0.70 && !ctx.inJumpResetArc) ||
-        (this.combat.consecutiveHitsTaken >= 2 &&
-          !ctx.inJumpResetArc &&
-          ctx.cooldownProgress < 0.68 &&
-          now - this.combat.lastJumpResetAt < 450) ||
-        (this.combat.consecutiveHitsTaken >= 1 &&
-          now - this.combat.lastHitLandedOnTarget < 140 &&
-          hpLead <= -2 &&
-          botHp <= 12 &&
-          !enemyOnCooldown &&
-          reach <= 2.40)
-      );
+      reach <= 2.88 &&
+      (losingFlyout || perfectFlyoutOpening);
 
     if (canArmFlyout) {
       this.flyoutStartedAt = now;
-      this.flyoutUntil = now + 240;
+      this.flyoutUntil = now + 290;
+      this.lastFlyoutHadCrit = false;
+    }
+
+    // Don't cut a falling flyout crit 1 tick before Tick 8 lands inside reach!
+    if (
+      now < this.flyoutUntil &&
+      !ctx.botOnGround &&
+      ctx.isFallingForCrit &&
+      reach <= 2.98 &&
+      ctx.cooldownProgress >= 0.65 &&
+      now - this.flyoutStartedAt < 410
+    ) {
+      this.flyoutUntil = Math.max(this.flyoutUntil, now + 80);
     }
 
     if (
       now < this.flyoutUntil &&
-      (reach >= 3.28 || targetRetreating || targetFacingAway || targetLowHp || ctx.cooldownProgress >= 0.88)
+      (reach >= 3.12 || targetRetreating || targetFacingAway || targetLowHp || (ctx.cooldownProgress >= 0.92 && reach > 3.00))
     ) {
       this.flyoutUntil = 0;
     }
 
     const inFlyout = now < this.flyoutUntil;
+    if (prevSwordState === 'FLYOUT_EXIT' && !inFlyout && !targetFacingAway && !targetLowHp) {
+      this.lastFlyoutEndedAt = now;
+    }
 
     let swordState = 'ENGAGE_NEUTRAL';
     if (inFlyout) {
@@ -865,18 +1111,55 @@ class CombatAI {
       reach <= 2.95 &&
       !ctx.targetShielding;
 
-    // Genuine crit openings: opponent eating/potting, cobwebbed, turned, whiffed, on cooldown,
-    // deflect-punishing, or knocked out of combo while off-cooldown / backing!
+    const critSuppressed = now < this.critSuppressionUntil;
+    const groundedSuppressed = now < this.groundedSuppressionUntil;
+    const mirrorActive = this.mirrorDetected || groundedSuppressed;
+    const deflectPerf = this.getBucketPerf('deflect_strafe');
+    const fastTradePerf = this.getBucketPerf('fast_trade');
+    const delayPerf = this.getBucketPerf('delayed_combo');
+
+    // Genuine crit openings: eating/cobweb/turned, whiffed, deflect-punish, combo hit into crit,
+    // or breaking sprint-hit / mirror stalemates when enemy is on cooldown / off-angle!
+    const breakStalemateCrit = Boolean(
+      !critSuppressed &&
+      (this.combat.sprintHitsSinceCrit >= 2 || (mirrorActive && this.tempoMixupPhase === 2)) &&
+      reach >= 1.85 &&
+      reach <= 3.05 &&
+      (enemyOnCooldown || enemyCooldownProgress < 0.78 || !ctx.targetAimingAtMe)
+    );
+    // High-ping crit-first neutral opener (when not locked into a 3-block rebound/combo)
+    const highPingCritInit = Boolean(
+      isHighPing &&
+      !critSuppressed &&
+      this.combat.consecutiveHitsLanded === 0 &&
+      !hitOutOfRangeRebound &&
+      reach >= 1.85 &&
+      reach <= 2.94 &&
+      (enemyOnCooldown || enemyCooldownProgress < 0.84 || !ctx.targetAimingAtMe || this.combat.consecutiveHitsTaken === 0)
+    );
+    const critChainActive = Boolean(
+      !critSuppressed &&
+      this.combat.doubleCritReady &&
+      dCritChainCount < desiredCritChain &&
+      (enemyOnCooldown || !ctx.targetAimingAtMe || this.combat.consecutiveHitsLanded >= 1)
+    );
+    const comboToCritReady = Boolean(
+      !critSuppressed &&
+      (kbWindowActive || now - this.combat.lastHitLandedOnTarget < 800) &&
+      this.combat.consecutiveHitsLanded >= desiredComboHits &&
+      (enemyOnCooldown || !ctx.targetAimingAtMe || targetBackingInCombo || ctx.targetAirborne || (ctx.targetRising && enemyCooldownProgress < 0.86))
+    );
     const safeToJumpCrit =
       targetEatingOrUsing ||
       ctx.targetInCobweb ||
       targetFacingAway ||
       (opponentWhiffedRecently && enemyOnCooldown) ||
       (deflectPunishActive && enemyOnCooldown) ||
+      breakStalemateCrit ||
+      highPingCritInit ||
+      critChainActive ||
       (targetVulnerable && (enemyOnCooldown || !ctx.targetAimingAtMe)) ||
-      (kbWindowActive &&
-        this.combat.consecutiveHitsLanded >= desiredComboHits &&
-        (enemyOnCooldown || !ctx.targetAimingAtMe || targetBackingInCombo || (ctx.targetRising && enemyCooldownProgress < 0.86)));
+      comboToCritReady;
 
     let mode = 'combo';
     let allowHitSelect = false;
@@ -910,11 +1193,30 @@ class CombatAI {
     let useInsaneSpacing = true;
     let useMaxComboSpacing = true;
     let delaySprintHit = false;
+    let delaySprintMs = 85;
     let usePrussoHitSelect = false;
     let preferSTapReset = reach <= 2.45 && !targetRetreating && !targetFacingAway;
     let useFallingCritEntry = false;
     let allowEarlyEscaperPickHit = false;
+    let useWhiffBait = false;
+    let useFlyoutCrit = false;
+    let useStrafeFlyoutCrit = false;
+    let useFlyoutLungeUppercut = false;
+    let useStrafeDCrit = false;
     let actionTag = 'combo_sprint';
+
+    const quickComboHits = Math.max(0, this.combat.consecutiveHitsLanded - (this.quickComboStartHits || 0));
+    const inQuickCombo = Boolean(
+      now < this.quickComboUntil &&
+      quickComboHits < 2 &&
+      !ctx.recentlyHit &&
+      reach <= 3.20 &&
+      !targetEatingOrUsing &&
+      (!ctx.targetShielding || shieldDisabled)
+    );
+    if (now < this.quickComboUntil && (quickComboHits >= 2 || ctx.recentlyHit)) {
+      this.quickComboUntil = 0;
+    }
 
     const sprintResetStyle =
       ctx.distance <= 2.45 && this.opponentStyle !== 'scritter'
@@ -930,9 +1232,12 @@ class CombatAI {
       actionTag = 'shield_break';
     } else if (swordState === 'FLYOUT_EXIT') {
       mode = 'flyout';
+      useFlyoutCrit = !critSuppressed && reach <= 3.00 && !targetEatingOrUsing;
+      useStrafeFlyoutCrit = useFlyoutCrit || reach <= 3.15;
+      useCritSpam = useFlyoutCrit;
       useStraightLine = false;
-      useStrafe = false;
-      actionTag = 'flyout_exit';
+      useStrafe = true;
+      actionTag = useFlyoutCrit ? 'strafe_flyout_crit' : 'flyout_exit';
     } else if (
       // Immediate HT1 Grounded Deflection / S-Tap Deflect / Reverse Deflect when hit while cooldown >= 82%
       ctx.deflectArmed &&
@@ -945,6 +1250,36 @@ class CombatAI {
       useStraightLine = !useSTapDeflect;
       useStrafe = false;
       actionTag = this.combat.reverseDeflectWindow ? 'reverse_deflect' : 'deflect_stun';
+    } else if (
+      // Out-of-Reach Flyout Follow-up -> Sprint-Jump Lunge Uppercut Crit into Quick Combo!
+      this.lastFlyoutEndedAt > 0 &&
+      now - this.lastFlyoutEndedAt <= 950 &&
+      !critSuppressed &&
+      !targetLowHp &&
+      !targetEatingOrUsing &&
+      reach >= 2.85 &&
+      reach <= 4.30 &&
+      ctx.cooldownProgress >= 0.25 &&
+      ctx.cooldownProgress <= 0.76
+    ) {
+      mode = 'crit';
+      useUppercut = true;
+      useLungeDCrit = true;
+      useFlyoutLungeUppercut = true;
+      useCritSpam = true;
+      useStraightLine = true;
+      useStrafe = false;
+      actionTag = 'flyout_lunge_uppercut';
+    } else if (inQuickCombo) {
+      // Quick 1-2 hit 84.6% Sprint/S-Tap Combo immediately after landing Lunge Uppercut Crit -> cycles back to D-Crit spam!
+      mode = 'combo';
+      useStraightLine = true;
+      useStrafe = reach < 1.85 && ctx.cooldownProgress < 0.62;
+      useInsaneSpacing = true;
+      useMaxComboSpacing = true;
+      preferSTapReset = reach <= 2.45 && !targetRetreating && !targetFacingAway;
+      usePickHit = reach >= 2.55 && reach <= 3.00;
+      actionTag = 'quick_combo';
     } else if (
       // Fast Agro Crit Spam & Punish: eat/pot/bow, cobweb, still, cornered (safe), low-HP push, or turned away
       (
@@ -960,6 +1295,12 @@ class CombatAI {
           (this.combat.consecutiveHitsLanded === 0 || reach <= 2.35 || targetRetreating) &&
           (!ctx.targetAimingAtMe || enemyOnCooldown))
       ) &&
+      (!ctx.botOnGround ||
+        ctx.cooldownProgress < 0.80 ||
+        targetEatingOrUsing ||
+        ctx.targetInCobweb ||
+        targetFacingAway ||
+        (enemyOnCooldown && reach <= 2.35)) &&
       !ctx.recentlyHit
     ) {
       const chasing = targetActivelyRunning || (targetRetreating && ctx.distance > 2.85);
@@ -970,9 +1311,14 @@ class CombatAI {
       useLungeDCrit = ctx.distance <= 3.65;
       useDCritBackStab = targetFacingAway || (!chasing && ctx.distance >= 1.45 && ctx.distance <= 2.15 && !ctx.targetAimingAtMe);
       useFastSprintInterrupt = targetEatingOrUsing || targetHp <= 3.5;
-      useStraightLine = true;
-      useStrafe = false;
-      actionTag = targetFacingAway ? 'dcrit_backstab' : 'agro_crit_spam';
+      useStrafeDCrit = Boolean(!chasing && !useDCritBackStab && !ctx.targetInCobweb && reach <= 2.65 && ctx.targetAimingAtMe && !ctx.botOnGround);
+      useStrafe = useStrafeDCrit;
+      useStraightLine = !useStrafe;
+      actionTag = targetFacingAway
+        ? 'dcrit_backstab'
+        : useStrafeDCrit
+          ? 'strafe_dcrit'
+          : 'agro_crit_spam';
     } else if (canInstantLethalTap) {
       mode = 'combo';
       useFastSprintInterrupt = true;
@@ -980,14 +1326,24 @@ class CombatAI {
       useStrafe = false;
       actionTag = 'combo_sprint';
     } else if (
-      // D-Crit / Double-Crit / Backstab / Hop-Crit when we have a genuine opening (never cancel mid-air if enemy steps inside 1.65!)
+      // D-Crit / Double-Crit / Backstab / Strafe D-Crit / Hop-Crit when we have a genuine opening & crits aren't getting anti-aired
+      // On ground at >= 78% cooldown, prefer firing the grounded 84.6%/100% hit first unless opponent is defenseless/close on cooldown
       this.combat.hasTechnique('doubleCrit') &&
-      (reach >= 1.65 || !ctx.botOnGround) &&
+      !critSuppressed &&
+      (reach >= 1.60 || !ctx.botOnGround) &&
       reach <= 3.10 &&
       dCritChainCount < desiredCritChain &&
-      (this.combat.critsSinceSprintHit < 2 || !ctx.botOnGround || targetFacingAway) &&
+      (this.combat.critsSinceSprintHit < desiredCritChain || !ctx.botOnGround || targetFacingAway) &&
+      (!ctx.botOnGround ||
+        ctx.cooldownProgress < 0.62 ||
+        targetEatingOrUsing ||
+        ctx.targetInCobweb ||
+        targetFacingAway ||
+        deflectPunishActive ||
+        opponentWhiffedRecently ||
+        (enemyOnCooldown && reach <= 2.35 && ctx.cooldownProgress < 0.78)) &&
       safeToJumpCrit &&
-      !ctx.recentlyHit
+      (!ctx.recentlyHit || enemyOnCooldown)
     ) {
       mode = 'doubleCrit';
       useDCritBackStab = targetFacingAway || (!ctx.targetAimingAtMe && reach <= 2.25);
@@ -995,9 +1351,20 @@ class CombatAI {
       useSprintCrit = reach >= 2.05;
       useHopCrit = (this.opponentJumpResetDetected || targetRetreating) && reach >= 2.35 && reach <= 2.98;
       useCritSpam = true;
-      useStraightLine = true;
-      useStrafe = false;
-      actionTag = useDCritBackStab ? 'dcrit_backstab' : 'lunge_dcrit';
+      useStrafeDCrit = Boolean(
+        !useDCritBackStab &&
+        !targetActivelyRunning &&
+        !ctx.inJumpResetArc &&
+        reach <= 2.75 &&
+        (ctx.targetAimingAtMe || mirrorActive || isHighPing || this.combat.consecutiveHitsTaken >= 1)
+      );
+      useStrafe = Boolean(useStrafeDCrit && (!ctx.botOnGround || (reach <= 2.35 && ctx.cooldownProgress < 0.70)));
+      useStraightLine = !useStrafe;
+      actionTag = useDCritBackStab
+        ? 'dcrit_backstab'
+        : useStrafeDCrit
+          ? 'strafe_dcrit'
+          : 'lunge_dcrit';
     } else if (
       // Three-Blocker ONLY right at the 3.00-3.28 edge when opponent jumped early so we catch their landing
       this.combat.hasTechnique('threeBlocker') &&
@@ -1057,9 +1424,9 @@ class CombatAI {
     ) {
       if (
         w.sHoldDeflect >= 0.50 &&
-        ctx.cooldownProgress < 0.85 &&
+        ctx.cooldownProgress < 0.80 &&
         reach >= 1.85 &&
-        reach <= 3.18 &&
+        reach <= 2.85 &&
         now - this.lastSHoldDeflectArmAt > 650
       ) {
         mode = 'deflect';
@@ -1086,11 +1453,10 @@ class CombatAI {
       }
     } else if (
       ctx.inJumpResetArc &&
-      reach <= 3.02 &&
-      !ctx.recentlyHit
+      reach <= 3.15
     ) {
-      // Reactive Jump Reset Arc: punish crit at >= 91% ONLY when enemy is on cooldown, else sprint-KB through landing
-      if (ctx.cooldownProgress >= 0.68 && enemyOnCooldown) {
+      // Reactive Jump Reset Arc: punish crit at Tick 8 whenever enemy is on cooldown & our cooldown will be ready; else aggressive forward air counter-hit!
+      if (ctx.cooldownProgress >= 0.42 && (enemyOnCooldown || !ctx.targetAimingAtMe)) {
         mode = 'crit';
         usePCrit = true;
         useNoKBCrit = true;
@@ -1105,31 +1471,32 @@ class CombatAI {
         actionTag = 'combo_sprint';
       }
     } else if (
-      // Instant P-Crit off recent KB / deflect punish when enemy is on cooldown (cap consecutive crits vs crit_spammer so we re-stun with Sprint Hits!)
+      // Instant P-Crit off recent KB / deflect punish while enemy is on cooldown (don't block with 450ms recentlyHit!)
       this.combat.hasTechnique('pCrit') &&
       (this.combat.pCritAvailable || deflectPunishActive) &&
-      reach <= 2.95 &&
+      reach <= 3.00 &&
       ctx.botOnGround &&
       enemyOnCooldown &&
-      !ctx.recentlyHit &&
       this.combat.critsSinceSprintHit < 1 &&
-      (now - this.combat.lastHurtAt < 650 || deflectPunishActive)
+      ((now - this.combat.lastHurtAt >= 160 && now - this.combat.lastHurtAt < 720) || deflectPunishActive)
     ) {
       mode = 'doubleCrit';
       usePCrit = true;
       useCritSpam = true;
-      useLungeDCrit = deflectPunishActive;
+      useLungeDCrit = deflectPunishActive || reach >= 2.20;
       useStraightLine = true;
       useStrafe = false;
       actionTag = deflectPunishActive ? 'deflect_punish' : 'p_crit';
     } else if (
-      // Uppercut: pop-crit ONLY when enemy is rising while on cooldown/off-angle — if they jump with ready cooldown, stay grounded & sprint-hit them away!
+      // Uppercut: pop-crit when enemy jumps/rises while on cooldown or mid-combo (not when they're about to swing on us at >78% cd)
       ctx.targetRising &&
       (reach >= 1.75 || !ctx.botOnGround) &&
-      reach <= 2.95 &&
-      ctx.cooldownProgress >= 0.65 &&
+      reach <= 2.90 &&
+      ctx.cooldownProgress >= 0.40 &&
+      ctx.cooldownProgress < 0.80 &&
+      !critSuppressed &&
       this.combat.hasTechnique('uppercut') &&
-      (enemyOnCooldown || !ctx.targetAimingAtMe || (this.combat.consecutiveHitsLanded >= 2 && enemyCooldownProgress < 0.84)) &&
+      (enemyOnCooldown || !ctx.targetAimingAtMe || (this.combat.consecutiveHitsLanded >= 1 && enemyCooldownProgress < 0.84)) &&
       !ctx.recentlyHit
     ) {
       mode = 'crit';
@@ -1190,16 +1557,59 @@ class CombatAI {
       useMaxComboSpacing = true;
       preferSTapReset = reach <= 2.45 && !targetRetreating && !targetFacingAway;
 
-      // Delayed Sprint Hit mid-combo against opponents who jump-reset to bait early jump & launch them!
+      // Delayed Sprint Hit mid-combo or mirror-tempo break: bait jump resets, desync identical ticks, or hold 2.58-2.90 edge spacing
+      const mirrorTempoDelay = Boolean(
+        mirrorActive &&
+        this.tempoMixupPhase === 1 &&
+        reach >= 2.05 &&
+        reach <= 2.68 &&
+        (delayPerf.rate >= fastTradePerf.rate || groundedSuppressed)
+      );
       delaySprintHit = Boolean(
         this.combat.hasTechnique('delayedSprintHit') &&
-        this.combat.consecutiveHitsLanded >= 2 &&
-        this.opponentJumpResetDetected &&
-        reach >= 1.95 &&
-        reach <= 2.65 &&
         !targetRetreating &&
-        !targetLowHp
+        !targetFacingAway &&
+        !targetLowHp &&
+        !targetEatingOrUsing &&
+        ((this.combat.consecutiveHitsLanded >= 2 &&
+          (this.opponentJumpResetDetected || ctx.targetRising) &&
+          reach >= 1.90 &&
+          reach <= 2.72) ||
+          (ctx.holdingCombo &&
+            reach >= 1.95 &&
+            reach < 2.48 &&
+            (this.opponentStyle !== 'nokb_brawler' || !enemyReadyToSwing)) ||
+          mirrorTempoDelay)
       );
+      if (delaySprintHit && (mirrorTempoDelay || (this.combat.consecutiveHitsLanded >= 2 && (this.opponentJumpResetDetected || ctx.targetRising)))) {
+        delaySprintMs = mirrorTempoDelay ? 95 : 105;
+      }
+
+      // Mirror / Grounded-Stalemate Whiff-Bait: step just past 3.00 as opponent's 84.6% swing fires, then punish their 625ms recovery!
+      const canArmWhiffBait = Boolean(
+        this.combat.consecutiveHitsLanded === 0 &&
+        ctx.botOnGround &&
+        !ctx.inJumpResetArc &&
+        !targetRetreating &&
+        !targetFacingAway &&
+        !targetEatingOrUsing &&
+        !targetLowHp &&
+        reach >= 2.58 &&
+        reach <= 3.10 &&
+        enemyCooldownProgress >= 0.72 &&
+        enemyCooldownProgress <= 0.96 &&
+        ctx.cooldownProgress < 0.86 &&
+        (mirrorActive || deflectPerf.rate > fastTradePerf.rate + 0.10) &&
+        now - this.lastWhiffBaitArmAt > 900
+      );
+      if (canArmWhiffBait) {
+        this.whiffBaitUntil = now + 130;
+        this.lastWhiffBaitArmAt = now;
+      }
+      if (now < this.whiffBaitUntil && (reach >= 3.22 || opponentWhiffedRecently || enemyOnCooldown || ctx.cooldownProgress >= 0.94)) {
+        this.whiffBaitUntil = 0;
+      }
+      useWhiffBait = Boolean(now < this.whiffBaitUntil && ctx.botOnGround && reach < 3.15 && !targetRetreating);
 
       // Sprint Sweep: intentionally hold W without resetting once when they hold S in combo so they can't fly out
       useSprintSweep = Boolean(
@@ -1213,6 +1623,29 @@ class CombatAI {
         !ctx.targetInCobweb
       );
 
+      // Active off-cooldown angle strafe during neutral/losing trades or tight chest range (< 1.85)
+      const closeChestClipRisk = Boolean(
+        reach < 1.85 &&
+        ctx.cooldownProgress < 0.55 &&
+        !targetFacingAway &&
+        !targetEatingOrUsing
+      );
+      const wantsAngleCut = Boolean(
+        !ctx.inJumpResetArc &&
+        ctx.cooldownProgress < 0.64 &&
+        reach <= 3.25 &&
+        (closeChestClipRisk ||
+          !ctx.holdingCombo ||
+          this.combat.consecutiveHitsTaken >= 1 ||
+          swordState === 'TRADE_EXCHANGE' ||
+          mirrorActive ||
+          combinedPing >= 140)
+      );
+      if (wantsAngleCut) {
+        useStrafe = true;
+        useSidesweep = reach <= 2.20 || closeChestClipRisk;
+      }
+
       allowEarlyEscaperPickHit =
         swordState === 'COMBO_HOLD' &&
         targetRetreating &&
@@ -1221,17 +1654,21 @@ class CombatAI {
         reach <= 2.98 &&
         !targetLowHp;
       usePickHit = targetHasMomentum && enemyReadyToSwing && !winningTrade && reach >= 2.35 && reach <= 2.95;
-      useFollowupSweep = ctx.targetAirborne && reach <= 2.85 && winningTrade;
+      useFollowupSweep = ctx.targetAirborne && reach >= 2.65 && reach <= 2.92 && winningTrade;
       useFallingSprintHit = !ctx.botOnGround && ctx.targetAirborne && reach <= 2.95 && winningTrade;
       actionTag = hitOutOfRangeRebound
         ? 'rebound_stap_combo'
-        : useSprintSweep
-          ? 'sprint_sweep'
-          : delaySprintHit
-            ? 'delayed_sprint'
-            : usePickHit
-              ? 'pick_hit'
-              : 'combo_sprint';
+        : useWhiffBait
+          ? 'whiff_bait'
+          : useSprintSweep
+            ? 'sprint_sweep'
+            : delaySprintHit
+              ? 'delayed_sprint'
+              : usePickHit
+                ? 'pick_hit'
+                : useSidesweep
+                  ? 'sidesweep'
+                  : 'combo_sprint';
     }
 
     // 1vN outnumbered escape strafe if pinched
@@ -1239,18 +1676,24 @@ class CombatAI {
       useStrafe = true;
     }
 
-    // Protect straight-line momentum: only allow micro-strafe when nose-to-nose (<= 1.78) off cooldown or outnumbered
+    // Protect final sprint ramp: cut strafe once cooldown >= 0.64 (~225ms sprint ramp before 84.6% swing) or outside melee range
+    // Exception: airborne Strafe D-Crits and Flyout Crits keep sprint OFF, so lateral strafe helps dodge crosshairs!
+    const keepAirCritStrafe = Boolean(
+      ((useStrafeDCrit || useStrafeFlyoutCrit) && !ctx.botOnGround) ||
+      mode === 'flyout'
+    );
     if (
       !crowd.isOutnumbered &&
       useStrafe &&
-      (reach > 1.78 || ctx.cooldownProgress >= 0.70 || mode === 'approach' || mode === 'flyout' || ctx.inJumpResetArc)
+      !keepAirCritStrafe &&
+      (reach > 3.25 || ctx.cooldownProgress >= 0.64 || mode === 'approach' || mode === 'flyout' || ctx.inJumpResetArc)
     ) {
       useStrafe = false;
       useSidesweep = false;
       useStraightLine = mode !== 'flyout';
     }
 
-    if (useStrafe || ctx.isStrafing || !hasFullMomentum || mode === 'flyout') {
+    if ((useStrafe && !useFlyoutLungeUppercut) || ctx.isStrafing || !hasFullMomentum || mode === 'flyout') {
       useLunge = false;
       useDoubleJump = false;
     }
@@ -1266,7 +1709,7 @@ class CombatAI {
     }
 
     // Golden Rule of Knockback: mid-combo, don't grounded sprint-hit a falling target right above ground
-    // (hitting them mid-fall gives falling KB & breaks our combo; wait 1-2 ticks for rising/ground KB!)
+    // (hitting them mid-fall gives falling KB & breaks our combo; wait 1-3 ticks for low-Y/rising KB!)
     const targetHeightAboveBot = ctx.targetPos && ctx.botPos ? ctx.targetPos.y - ctx.botPos.y : 0;
     const goldenRuleHoldSprintHit = Boolean(
       this.combat.hasTechnique('goldenRuleKB') &&
@@ -1274,27 +1717,77 @@ class CombatAI {
       this.combat.consecutiveHitsLanded >= 1 &&
       ctx.botOnGround &&
       ctx.targetFalling &&
-      ctx.targetVelY < -0.14 &&
-      targetHeightAboveBot > 0.08 &&
-      targetHeightAboveBot <= 0.72 &&
-      reach < 2.68 &&
+      ctx.targetVelY < -0.10 &&
+      targetHeightAboveBot > 0.04 &&
+      targetHeightAboveBot <= 0.85 &&
+      reach < 2.72 &&
       !targetLowHp &&
       !targetEatingOrUsing &&
       !targetFacingAway &&
-      !ctx.targetRetreating &&
-      ctx.cooldownProgress < 0.99
+      !ctx.targetRetreating
     );
 
-    // Fast Sword & Sweep Hitting (>=88% charge) on active combos, lethal finishes & chases
-    const preferFastAttack =
+    // Phase 1 (84.6% Advantage Hit) vs Phase 2 (96%+ Delayed Combo Maintenance):
+    // - Use 84.6% (Tick 11, 550ms) to win first hit, break stalemates, punish jump-resets, save outer-edge combos, or finish kills.
+    // - Once holding a combo inside < 2.72 reach, intentionally delay hits to 96%+ (and wait for Golden Rule / spacing) to milk combos!
+    const holdingCleanCombo = Boolean(
+      this.combat.consecutiveHitsLanded >= 1 &&
+      !ctx.recentlyHit &&
+      swordState === 'COMBO_HOLD'
+    );
+    const outerEdgeComboSave = Boolean(
+      holdingCleanCombo &&
+      reach >= 2.72 &&
+      reach <= 3.00
+    );
+    // Unlock 84.6% (Tick 11, 2.39x/s crit DPS or priority first-hit steal) on advantage swings AND urgent falling crits!
+    const fast846CritOpening = Boolean(
+      (mode === 'crit' || mode === 'doubleCrit' || useFlyoutCrit || useStrafeFlyoutCrit) &&
+      (enemyOnCooldown || useFlyoutCrit || useStrafeFlyoutCrit || useFlyoutLungeUppercut || targetLowHp || targetEatingOrUsing || targetFacingAway || ctx.inJumpResetArc || deflectPunishActive || opponentWhiffedRecently)
+    );
+    const useFastAdvantageHit = Boolean(
+      swordState === 'ENGAGE_NEUTRAL' ||
+      swordState === 'TRADE_EXCHANGE' ||
+      inQuickCombo ||
+      this.combat.consecutiveHitsLanded === 0 ||
+      this.combat.consecutiveHitsTaken >= 1 ||
+      ctx.deflectArmed ||
+      ctx.inJumpResetArc ||
+      (!holdingCleanCombo && deflectPunishActive) ||
+      fast846CritOpening ||
+      hitOutOfRangeRebound ||
+      useFastSprintInterrupt ||
+      allowEarlyEscaperPickHit ||
+      usePickHit ||
+      useFallingSprintHit ||
+      targetEatingOrUsing ||
+      targetLowHp ||
+      targetRetreating ||
+      targetFacingAway ||
+      targetActivelyRunning ||
+      outerEdgeComboSave
+    );
+    const delayComboHit = Boolean(
+      holdingCleanCombo &&
+      !inQuickCombo &&
+      !useFastAdvantageHit &&
+      mode === 'combo' &&
+      reach < 2.72 &&
+      !targetLowHp &&
+      !targetEatingOrUsing &&
+      !targetRetreating &&
+      !targetFacingAway
+    );
+
+    const preferFastAttack = Boolean(
       !useAgroCritSpam &&
+      !delayComboHit &&
       ctx.botOnGround &&
       !useFallingSprintHit &&
       mode !== 'crit' &&
       mode !== 'doubleCrit' &&
-      (targetHp <= 5 ||
-        (targetActivelyRunning && reach >= 2.45 && reach <= 2.98) ||
-        (this.combat.consecutiveHitsLanded >= 1 && reach >= 2.25));
+      useFastAdvantageHit
+    );
 
     // Only wait for 95% charge on isolated ambush backstabs — NEVER slow down crit spam / chases / trade punishes!
     const preferFullChargeBurst =
@@ -1308,7 +1801,7 @@ class CombatAI {
     const useOffBeatCrit = false;
     const offBeatDelayMs = 0;
     const holdForRisingKB = goldenRuleHoldSprintHit;
-    const stayGroundedForTrade = mode !== 'crit' && mode !== 'doubleCrit';
+    const stayGroundedForTrade = mode !== 'crit' && mode !== 'doubleCrit' && !useFlyoutCrit && !useStrafeFlyoutCrit;
 
     const isGoodCritAgro = Boolean(
       useAgroCritSpam ||
@@ -1319,6 +1812,10 @@ class CombatAI {
       deflectPunishActive ||
       useLungeDCrit ||
       useDCritBackStab ||
+      useFlyoutCrit ||
+      useStrafeFlyoutCrit ||
+      useFlyoutLungeUppercut ||
+      useStrafeDCrit ||
       usePCrit ||
       useUppercut ||
       ctx.isFallingForCrit ||
@@ -1329,7 +1826,9 @@ class CombatAI {
 
     this.lastActionTag = actionTag;
 
-    const sweetSpotMin = useInsaneSpacing || mode === 'combo' ? 2.62 : 2.15;
+    const sweetSpotMin = useInsaneSpacing || mode === 'combo'
+      ? (combinedPing >= 140 ? 2.66 : 2.62)
+      : 2.15;
     const sweetSpotMax = useInsaneSpacing || mode === 'combo' ? 2.96 : 2.82;
     const targetGenuinelyRetreating = Boolean(
       targetRetreating &&
@@ -1341,6 +1840,9 @@ class CombatAI {
       swordState,
       adaptationStage: this.adaptationStage,
       adaptedCounter: this.adaptedCounter,
+      mirrorDetected: this.mirrorDetected,
+      critSuppressed,
+      groundedSuppressed,
       actionTag,
       sprintResetStyle,
       weights: { ...w },
@@ -1369,6 +1871,8 @@ class CombatAI {
       targetHasMomentum,
       targetMomentumBroken,
       preferFastAttack,
+      useFastAdvantageHit,
+      delayComboHit,
       preferFullChargeBurst,
       useOffBeatCrit,
       offBeatDelayMs,
@@ -1398,9 +1902,16 @@ class CombatAI {
       useSHoldDeflect,
       useTurnback,
       useStrafe,
+      useFlyoutCrit,
+      useStrafeFlyoutCrit,
+      useFlyoutLungeUppercut,
+      useStrafeDCrit,
+      inQuickCombo,
+      useWhiffBait,
       useInsaneSpacing,
       useMaxComboSpacing,
       delaySprintHit,
+      delaySprintMs,
       usePrussoHitSelect,
       preferSTapReset,
       goldenRuleHoldSprintHit,
