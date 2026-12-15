@@ -16,6 +16,7 @@ class TargetSystem {
     this.allies = new Set();
     this.autoDetectAttackers = true;
     this.ffaMode = false;
+    this.ffaPersistent = false;
     this.lastFfaRefreshAt = 0;
     this.currentTarget = '';
     this.lastSwitchAt = 0;
@@ -112,6 +113,7 @@ class TargetSystem {
 
   setFfaMode(enabled) {
     this.ffaMode = Boolean(enabled);
+    this.ffaPersistent = Boolean(enabled);
     if (this.ffaMode) {
       return this.pickRandomFfaTarget();
     }
@@ -132,14 +134,32 @@ class TargetSystem {
     return candidates;
   }
 
-  pickRandomFfaTarget() {
-    const now = Date.now();
-    this.lastFfaRefreshAt = now;
+  syncFfaTargetsInSight() {
+    if (!this.ffaMode) return [];
+    this.lastFfaRefreshAt = Date.now();
     const candidates = this.getLiveFfaCandidates();
     this.targets = candidates;
     for (const u of candidates) {
       this.ensureStats(u);
     }
+    if (this.currentTarget && !candidates.includes(this.currentTarget)) {
+      this.currentTarget = '';
+    }
+    return candidates;
+  }
+
+  onEntitySpawn(entity) {
+    if (!this.ffaMode || !entity || entity.type !== 'player') return false;
+    const username = entity.username;
+    if (!username || username === this.bot.username || this.allies.has(username)) return false;
+    if (typeof entity.health === 'number' && entity.health <= 0) return false;
+    this.addTarget(username);
+    return true;
+  }
+
+  pickRandomFfaTarget() {
+    const now = Date.now();
+    const candidates = this.syncFfaTargetsInSight();
 
     if (candidates.length === 0) {
       this.currentTarget = '';
@@ -164,8 +184,10 @@ class TargetSystem {
     return picked;
   }
 
-  clear() {
-    this.ffaMode = false;
+  clear(preserveFfa = false) {
+    if (!preserveFfa && !this.ffaPersistent) {
+      this.ffaMode = false;
+    }
     this.targets = [];
     this.currentTarget = '';
     this.stats.clear();
@@ -173,7 +195,7 @@ class TargetSystem {
   }
 
   hasTargets() {
-    return this.targets.length > 0 || this.ffaMode;
+    return this.targets.length > 0 || this.ffaMode || this.ffaPersistent;
   }
 
   getTargets() {
@@ -407,22 +429,17 @@ class TargetSystem {
    * @param {boolean} force
    */
   selectBestTarget(force = false) {
-    if (this.ffaMode) {
+    if (this.ffaMode || this.ffaPersistent) {
+      this.ffaMode = true;
       const now = Date.now();
+      const refreshInterval = this.targets.length === 0 ? 120 : 200;
+      if (force || now - this.lastFfaRefreshAt >= refreshInterval) {
+        this.syncFfaTargetsInSight();
+      }
       const curEntity = this.currentTarget ? this.bot.players[this.currentTarget]?.entity : null;
       const curAlive = Boolean(curEntity?.position && curEntity.isValid !== false && (curEntity.health ?? 20) > 0);
-      if (!curAlive && now - this.lastFfaRefreshAt > 250) {
-        return this.pickRandomFfaTarget();
-      }
-      // Keep synced with live players so 1vN anti-surround works during FFA brawls
-      if (now - this.lastFfaRefreshAt > 1000) {
-        this.lastFfaRefreshAt = now;
-        const candidates = this.getLiveFfaCandidates();
-        this.targets = candidates;
-        for (const u of candidates) this.ensureStats(u);
-        if (!curAlive && candidates.length > 0) {
-          return this.pickRandomFfaTarget();
-        }
+      if (!curAlive) {
+        this.currentTarget = '';
       }
     }
 

@@ -21,8 +21,10 @@ process.on('unhandledRejection', (err) => {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 class MCBot {
-  constructor(username) {
+  constructor(username, botIndex = 0) {
     this.username = username;
+    this.botIndex = botIndex;
+    this.strategy = 'adaptive';
     this.host = config.server.host;
     this.port = Number(config.server.port);
     this.version = config.bots.Version;
@@ -57,6 +59,7 @@ class MCBot {
     const worker = new Worker('./botWorker.js', {
       workerData: {
         username: this.username,
+        botIndex: this.botIndex,
         host: this.host,
         port: this.port,
         version: this.version,
@@ -77,6 +80,10 @@ class MCBot {
           this.reconnectAttempts = 0;
           this.setState('spawned', 'Spawned in world');
           console.log(`[${this.username}] Spawned in world`);
+          break;
+        case 'tactics':
+          this.strategy = message.strategy || 'adaptive';
+          this.updatedAt = new Date().toISOString();
           break;
         case 'kicked':
           this.setState('kicked', `Kicked: ${message.reason}`);
@@ -151,6 +158,7 @@ class MCBot {
   toJSON() {
     return {
       username: this.username,
+      strategy: this.strategy,
       host: this.host,
       port: this.port,
       version: this.version,
@@ -163,12 +171,12 @@ class MCBot {
 }
 
 async function spawnBots() {
-  const prefix = config.bots?.Username || 'Bot';
+  const prefix = config.bots?.Username || 'yn';
   for (let i = 0; i < NUM_BOTS; i++) {
     if (isShuttingDown) break;
-    const username = `${prefix}${i}`;
+    const username = `${prefix}${i + 1}`;
     console.log(`${username} Attempting to connect`);
-    new MCBot(username);
+    new MCBot(username, i);
     if (i < NUM_BOTS - 1 && SPAWN_DELAY > 0) {
       await sleep(SPAWN_DELAY);
     }
@@ -209,6 +217,7 @@ function renderStatusHtml() {
     <thead>
       <tr>
         <th>Username</th>
+        <th>Strategy</th>
         <th>Status</th>
         <th>Last Event</th>
         <th>Reconnects</th>
@@ -216,7 +225,7 @@ function renderStatusHtml() {
       </tr>
     </thead>
     <tbody id="bots-body">
-      <tr><td colspan="5">Loading worker status...</td></tr>
+      <tr><td colspan="6">Loading worker status...</td></tr>
     </tbody>
   </table>
   <script>
@@ -236,7 +245,7 @@ function renderStatusHtml() {
         if (!data.bots || data.bots.length === 0) {
           const row = document.createElement('tr');
           const cell = document.createElement('td');
-          cell.colSpan = 5;
+          cell.colSpan = 6;
           cell.textContent = 'Spawning bot workers...';
           row.appendChild(cell);
           tbody.appendChild(row);
@@ -246,6 +255,7 @@ function renderStatusHtml() {
         for (const bot of data.bots) {
           const row = document.createElement('tr');
           row.appendChild(createCell(bot.username));
+          row.appendChild(createCell(bot.strategy));
           row.appendChild(createCell(bot.status));
           row.appendChild(createCell(bot.lastEvent));
           row.appendChild(createCell(bot.reconnectAttempts));

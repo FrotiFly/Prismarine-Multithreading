@@ -59,7 +59,7 @@ async function startFfaMode(bot) {
 }
 
 function initBot() {
-  const { username, host, port, version, ffa } = workerData;
+  const { username, host, port, version, ffa, botIndex } = workerData;
   patchModernKnockbackVelocity(version);
 
   const bot = mineflayer.createBot({
@@ -73,7 +73,10 @@ function initBot() {
   bot.loadPlugin(commonsense);
   bot.loadPlugin(utils);
   bot.loadPlugin(targetSystem);
-  bot.loadPlugin(combat);
+  bot.loadPlugin((loadedBot) => {
+    combat(loadedBot);
+    loadedBot.combat.setBotIdentity(botIndex);
+  });
 
   postStatus('botReady', { username });
 
@@ -90,7 +93,31 @@ function initBot() {
 
     bot.on('death', () => {
       bot.chat('darn');
-      bot.combat.stop();
+      const keepFfa = Boolean(bot.targetSystem?.ffaPersistent);
+      bot.combat.stop(keepFfa);
+    });
+
+    bot.on('respawn', () => {
+      if (bot.targetSystem?.ffaPersistent) {
+        setTimeout(() => {
+          if (bot.targetSystem?.ffaPersistent && !bot.combat.inCombat) {
+            startFfaMode(bot).catch(() => {});
+          }
+        }, 800);
+      }
+    });
+
+    bot.on('entitySpawn', (entity) => {
+      if (bot.targetSystem?.ffaMode) {
+        bot.targetSystem.onEntitySpawn(entity);
+      }
+    });
+
+    bot.on('entityGone', (entity) => {
+      if (bot.targetSystem?.ffaMode && entity?.type === 'player') {
+        bot.targetSystem.removeTargetByEntity(entity);
+        bot.targetSystem.syncFfaTargetsInSight();
+      }
     });
 
     bot.on('entityHurt', (entity) => {
@@ -108,7 +135,7 @@ function initBot() {
       if (!bot.combat.inCombat) return;
 
       if (bot.targetSystem.ffaMode) {
-        bot.targetSystem.pickRandomFfaTarget();
+        bot.targetSystem.syncFfaTargetsInSight();
         return;
       }
 
@@ -125,7 +152,7 @@ function initBot() {
       if (!bot.combat.inCombat) return;
 
       if (bot.targetSystem.ffaMode) {
-        bot.targetSystem.pickRandomFfaTarget();
+        bot.targetSystem.syncFfaTargetsInSight();
         return;
       }
 
@@ -177,8 +204,16 @@ function initBot() {
         break;
       }
 
+      case 'kit': {
+        const kitName = args.join(' ').trim();
+        if (!kitName) break;
+        bot.chat(`/kit claim ${kitName}`);
+        break;
+      }
+
       case 'stop': {
-        bot.combat.stop();
+        if (bot.targetSystem) bot.targetSystem.ffaPersistent = false;
+        bot.combat.stop(false);
         break;
       }
 
@@ -194,7 +229,8 @@ function initBot() {
 
       case 'ffa': {
         if (args[0]?.toLowerCase() === 'stop' || args[0]?.toLowerCase() === 'off') {
-          bot.combat.stop();
+          if (bot.targetSystem) bot.targetSystem.ffaPersistent = false;
+          bot.combat.stop(false);
           break;
         }
         await startFfaMode(bot);

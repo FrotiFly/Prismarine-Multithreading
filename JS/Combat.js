@@ -1,29 +1,83 @@
 const CombatAI = require('./CombatAI.js');
 
-const WEAPON_COOLDOWNS = {
-  wooden_sword: 625, stone_sword: 625, iron_sword: 625,
-  golden_sword: 625, diamond_sword: 625, netherite_sword: 625,
-  wooden_axe: 1000, stone_axe: 1000, iron_axe: 1111,
-  golden_axe: 1000, diamond_axe: 1000, netherite_axe: 1000,
-  trident: 909,
-  wooden_pickaxe: 833, stone_pickaxe: 833, iron_pickaxe: 833,
-  golden_pickaxe: 833, diamond_pickaxe: 833, netherite_pickaxe: 833,
-  wooden_shovel: 1000, stone_shovel: 1000, iron_shovel: 1000,
-  golden_shovel: 1000, diamond_shovel: 1000, netherite_shovel: 1000,
-  wooden_hoe: 1000, stone_hoe: 500, iron_hoe: 333,
-  golden_hoe: 1000, diamond_hoe: 250, netherite_hoe: 250,
-  mace: 625,
+const WEAPON_TABLE = {
+  // Swords (Attack Speed 1.6 -> 625ms)
+  wooden_sword:    { cooldownMs: 625,  attackSpeed: 1.6,  damage: 4,   category: 'sword' },
+  golden_sword:    { cooldownMs: 625,  attackSpeed: 1.6,  damage: 4,   category: 'sword' },
+  stone_sword:     { cooldownMs: 625,  attackSpeed: 1.6,  damage: 5,   category: 'sword' },
+  copper_sword:    { cooldownMs: 625,  attackSpeed: 1.6,  damage: 5,   category: 'sword' },
+  iron_sword:      { cooldownMs: 625,  attackSpeed: 1.6,  damage: 6,   category: 'sword' },
+  diamond_sword:   { cooldownMs: 625,  attackSpeed: 1.6,  damage: 7,   category: 'sword' },
+  netherite_sword: { cooldownMs: 625,  attackSpeed: 1.6,  damage: 8,   category: 'sword' },
+
+  // Axes (Wooden/Stone 0.8 -> 1250ms, Copper/Iron 0.9 -> 1111ms, Golden/Diamond/Netherite 1.0 -> 1000ms)
+  wooden_axe:      { cooldownMs: 1250, attackSpeed: 0.8,  damage: 7,   category: 'axe' },
+  stone_axe:       { cooldownMs: 1250, attackSpeed: 0.8,  damage: 9,   category: 'axe' },
+  copper_axe:      { cooldownMs: 1111, attackSpeed: 0.9,  damage: 9,   category: 'axe' },
+  golden_axe:      { cooldownMs: 1000, attackSpeed: 1.0,  damage: 7,   category: 'axe' },
+  iron_axe:        { cooldownMs: 1111, attackSpeed: 0.9,  damage: 9,   category: 'axe' },
+  diamond_axe:     { cooldownMs: 1000, attackSpeed: 1.0,  damage: 9,   category: 'axe' },
+  netherite_axe:   { cooldownMs: 1000, attackSpeed: 1.0,  damage: 10,  category: 'axe' },
+
+  // Mace (Attack Speed 0.6 -> 1667ms; massive fall smash bonus)
+  mace:            { cooldownMs: 1667, attackSpeed: 0.6,  damage: 6,   category: 'mace' },
+
+  // Trident (Attack Speed 1.1 -> 909ms)
+  trident:         { cooldownMs: 909,  attackSpeed: 1.1,  damage: 9,   category: 'trident' },
+
+  // Spears (1.21.11)
+  wooden_spear:    { cooldownMs: 650,  attackSpeed: 1.54, damage: 2,   category: 'spear' },
+  golden_spear:    { cooldownMs: 950,  attackSpeed: 1.05, damage: 2,   category: 'spear' },
+  stone_spear:     { cooldownMs: 750,  attackSpeed: 1.33, damage: 3,   category: 'spear' },
+  copper_spear:    { cooldownMs: 850,  attackSpeed: 1.18, damage: 3,   category: 'spear' },
+  iron_spear:      { cooldownMs: 950,  attackSpeed: 1.05, damage: 4,   category: 'spear' },
+  diamond_spear:   { cooldownMs: 1050, attackSpeed: 0.95, damage: 5,   category: 'spear' },
+  netherite_spear: { cooldownMs: 1150, attackSpeed: 0.87, damage: 6,   category: 'spear' },
+
+  // Pickaxes (Attack Speed 1.2 -> 833ms)
+  wooden_pickaxe:    { cooldownMs: 833, attackSpeed: 1.2, damage: 2,   category: 'pickaxe' },
+  golden_pickaxe:    { cooldownMs: 833, attackSpeed: 1.2, damage: 2,   category: 'pickaxe' },
+  stone_pickaxe:     { cooldownMs: 833, attackSpeed: 1.2, damage: 3,   category: 'pickaxe' },
+  copper_pickaxe:    { cooldownMs: 833, attackSpeed: 1.2, damage: 3,   category: 'pickaxe' },
+  iron_pickaxe:      { cooldownMs: 833, attackSpeed: 1.2, damage: 4,   category: 'pickaxe' },
+  diamond_pickaxe:   { cooldownMs: 833, attackSpeed: 1.2, damage: 5,   category: 'pickaxe' },
+  netherite_pickaxe: { cooldownMs: 833, attackSpeed: 1.2, damage: 6,   category: 'pickaxe' },
+
+  // Shovels (Attack Speed 1.0 -> 1000ms)
+  wooden_shovel:     { cooldownMs: 1000, attackSpeed: 1.0, damage: 2.5, category: 'shovel' },
+  golden_shovel:     { cooldownMs: 1000, attackSpeed: 1.0, damage: 2.5, category: 'shovel' },
+  stone_shovel:      { cooldownMs: 1000, attackSpeed: 1.0, damage: 3.5, category: 'shovel' },
+  copper_shovel:     { cooldownMs: 1000, attackSpeed: 1.0, damage: 3.5, category: 'shovel' },
+  iron_shovel:       { cooldownMs: 1000, attackSpeed: 1.0, damage: 4.5, category: 'shovel' },
+  diamond_shovel:    { cooldownMs: 1000, attackSpeed: 1.0, damage: 5.5, category: 'shovel' },
+  netherite_shovel:  { cooldownMs: 1000, attackSpeed: 1.0, damage: 6.5, category: 'shovel' },
+
+  // Hoes (Wooden/Golden 1000ms, Stone/Copper 500ms, Iron 333ms, Diamond/Netherite 250ms)
+  wooden_hoe:        { cooldownMs: 1000, attackSpeed: 1.0, damage: 1,   category: 'hoe' },
+  golden_hoe:        { cooldownMs: 1000, attackSpeed: 1.0, damage: 1,   category: 'hoe' },
+  stone_hoe:         { cooldownMs: 500,  attackSpeed: 2.0, damage: 1,   category: 'hoe' },
+  copper_hoe:        { cooldownMs: 500,  attackSpeed: 2.0, damage: 1,   category: 'hoe' },
+  iron_hoe:          { cooldownMs: 333,  attackSpeed: 3.0, damage: 1,   category: 'hoe' },
+  diamond_hoe:       { cooldownMs: 250,  attackSpeed: 4.0, damage: 1,   category: 'hoe' },
+  netherite_hoe:     { cooldownMs: 250,  attackSpeed: 4.0, damage: 1,   category: 'hoe' },
+
+  // Unarmed / non-weapon item fallback (Attack Speed 4.0 -> 250ms)
+  unarmed:           { cooldownMs: 250,  attackSpeed: 4.0, damage: 1,   category: 'unarmed' },
 };
 
-const DEFAULT_COOLDOWN_MS = 625;
+const DEFAULT_COOLDOWN_MS = 250;
 const HURT_TIMER_MS = 500;
 const HURT_TIMER_BUFFER_MS = 20;
 const MAX_ATTACK_REACH = 3.0;
-const COOLDOWN_THRESHOLD = 0.80; // ~80% minimum for full sprint-KB or crit
-const PICK_HIT_THRESHOLD = 0.70;
-const WEAK_HIT_THRESHOLD = 0.45;
-const STAP_MAX_DISTANCE = 2.99;
-const STAP_TOO_FAR_DISTANCE = 4.5;
+const FALLING_CRIT_VEL_Y = -0.18;      // Guarantees Tick 8+ (-0.2277) so server fallDistance >= 0.228 (> 0.2) before crit packet arrives
+const COOLDOWN_THRESHOLD = 0.99;       // >= 99% (12-13 server ticks on 625ms sword) prevents timer-catchup weak hits
+const CRIT_COOLDOWN_THRESHOLD = 0.99;  // >= 99% guarantees server attackStrengthScale === 1.0 for every crit
+const BURST_COOLDOWN_THRESHOLD = 1.0;  // Full 100% quadratic charge (0.2 + 0.8 * c^2) for max burst crits
+const FAST_ATTACK_THRESHOLD = 0.98;    // Fast sword sprint hits (>= 12 full ticks = 612.5ms+, zero weak hits)
+const PICK_HIT_THRESHOLD = 0.99;
+const WEAK_HIT_THRESHOLD = 0.99;
+const STAP_MAX_DISTANCE = 2.95;
+const STAP_TOO_FAR_DISTANCE = 4.2;
 
 function normalizeAngle(rad) {
   let a = rad;
@@ -38,16 +92,18 @@ function clamp(val, min, max) {
 
 class Combat {
   /**
-   * Unified 1.9+ / 1.21+ Melee Combat Controller featuring:
-   * - Tier-1 Humanoid Spring-Damped Smooth Aim (with rare situational whiffs)
-   * - Kylaz + Vexayy + Cookieig 17-Note Aggro Sword Mechanics
-   * - 1vN Outnumbered TargetSystem Integration
+   * Dynamic Adaptive Combo-to-Crit 1.9+ / 1.21+ Melee Combat Controller:
+   * - No fixed playstyles: adapts crit/combo/counter weights live per fight
+   * - High-precision zero-whiff tracking onto enemy hitbox
+   * - Maximum DPS combo-to-crit chains & aggressive trade stealing
    *
    * @param {import('mineflayer').Bot} bot
    */
   constructor(bot) {
     this.bot = bot;
     this.ai = new CombatAI(bot, this);
+
+    this.botIndex = 0;
 
     this.inCombat = false;
     this.following = false;
@@ -68,6 +124,7 @@ class Combat {
     this.hitsTakenCount = 0;
     this.sprintHitsSinceCrit = 0;
     this.critsSinceSprintHit = 0;
+    this.dCritChainCount = 0;
     this.lastCritAt = 0;
     this.recentTradeBalance = 0;
     this.isAttacking = false;
@@ -76,9 +133,10 @@ class Combat {
     // Sprint & hop momentum tracking
     this.isSprinting = false;
     this.sprintStartedAt = 0;
+    this.sprintStoppedAt = 0;
     this.hopMomentumUntil = 0;
 
-    // Technique timers & flags
+    // Aggressive technique timers & flags
     this.wTapUntil = 0;
     this.sTapUntil = 0;
     this.hitSelectUntil = 0;
@@ -92,28 +150,33 @@ class Combat {
     this.crouchDodgeUntil = 0;
     this.hopPhaseUntil = 0;
     this.hopWaitingJump = false;
-    this.flyoutUntil = 0;
-    this.lastFlyoutAt = 0;
-
-    // Cookieig 17-Note micro-timers & cooldown guards
-    this.baitUntil = 0;
-    this.waitForEnemyCritUntil = 0;
-    this.lastWaitForCritArmAt = 0;
     this.prussoHitSelectUntil = 0;
     this.lastPrussoArmAt = 0;
-    this.comboBreakUntil = 0;
-    this.lastComboBreakAt = 0;
+    this.sHoldDeflectUntil = 0;
+    this.turnbackUntil = 0;
+    this.turnbackSide = 1;
+    this.threeBlockerUntil = 0;
+    this.doubleJumpPending = false;
+    this.doubleJumpAt = 0;
+    this.wasOnGround = true;
+    this.fallingTicks = 0;
+    this.fallDistanceEst = 0;
+    this.lastSwapResetAt = 0;
+    this.lastHeldItemKey = '';
+    this.offBeatCritUntil = 0;
+    this.lastOffBeatCritAt = 0;
+    this.risingKBHoldUntil = 0;
+    this.lastRisingKBHoldAt = 0;
 
     // Movement / strafe state
     this.strafeDirection = null;
     this.strafeUntil = 0;
-    this.zigzagStep = 0;
     this.lastDeflectAt = 0;
 
-    // Tier-1 Humanoid Aim State
+    // Precision Spring Aim State (zero deliberate whiffs)
     this.humanAim = {
       enabled: true,
-      missMultiplier: 1.0,
+      missMultiplier: 0,
     };
     this.aimInitialized = false;
     this.aimYaw = 0;
@@ -123,10 +186,6 @@ class Combat {
     this.aimErrorYaw = 0;
     this.aimErrorPitch = 0;
     this.aimNoisePhase = Math.random() * Math.PI * 2;
-    this.aimSlipUntil = 0;
-    this.aimSlipYaw = 0;
-    this.aimSlipPitch = 0;
-    this.lastAimSlipAt = 0;
     this.prevTargetVel = null;
     this.prevTargetId = null;
 
@@ -134,7 +193,6 @@ class Combat {
       'wTap',
       'pausingWTap',
       'sTap',
-      'shiftTap',
       'hitSelect',
       'prussoHitSelect',
       'jumpReset',
@@ -142,32 +200,45 @@ class Combat {
       'noKBCrit',
       'sprintCrit',
       'sprintSweep',
+      'sidesweep',
+      'backsweep',
+      'followupSweep',
+      'punishSweep',
+      'fallingSprintHit',
       'delayedSprintHit',
       'doubleCrit',
       'dCritBackStab',
-      'standingCrit',
       'pCrit',
       'uppercut',
       'deflectStrafe',
       'sTapDeflect',
+      'sHoldDeflect',
       'reverseDeflect',
-      'flyout',
-      'comboBreak',
-      'baitWhiff',
-      'circleStrafe',
-      'zigzagStrafe',
+      'turnback',
       'crouchDodge',
       'lunge',
-      'hop',
       'hopCrit',
       'threeBlocker',
+      'doubleJump',
       'pickHit',
       'weakHit',
       'goldenRuleKB',
       'noSweepHits',
       'offhandShield',
+      'attributeSwap',
     ]);
     this.techniques = new Map();
+  }
+
+  setBotIdentity(botIndex = 0) {
+    this.botIndex = Number(botIndex) || 0;
+    this.ai.setBotIdentity(this.botIndex);
+    this.aimNoisePhase = (this.botIndex * 1.37 + Math.random() * Math.PI) % (Math.PI * 2);
+    this.turnbackSide = this.botIndex % 2 === 0 ? 1 : -1;
+  }
+
+  setPlaystyle(_playstyle, botIndex = 0) {
+    this.setBotIdentity(botIndex);
   }
 
   registerTechnique(name, handler, enabled = true) {
@@ -194,8 +265,12 @@ class Combat {
   }
 
   setSprintState(active) {
-    if (active && !this.isSprinting) {
-      this.sprintStartedAt = Date.now();
+    const now = Date.now();
+    const wasSprinting = Boolean(this.isSprinting || this.bot.controlState?.sprint);
+    if (active && !wasSprinting) {
+      this.sprintStartedAt = now;
+    } else if (!active && wasSprinting) {
+      this.sprintStoppedAt = now;
     }
     this.isSprinting = active;
     this.bot.setControlState('sprint', active);
@@ -226,6 +301,7 @@ class Combat {
     this.consecutiveHitsTaken = 0;
     this.sprintHitsSinceCrit = 0;
     this.critsSinceSprintHit = 0;
+    this.dCritChainCount = 0;
     this.recentTradeBalance = 0;
     this.aimInitialized = false;
   }
@@ -236,23 +312,27 @@ class Combat {
     this.bot.clearControlStates();
   }
 
-  stop() {
+  stop(preserveFfa = false) {
     this.inCombat = false;
     this.following = false;
     this.mode = 'idle';
     this.targetUsername = '';
     this.target = null;
-    this.bot.targetSystem?.clear();
+    this.bot.targetSystem?.clear(preserveFfa);
+    this.bot.clearControlStates?.();
+    this.aimInitialized = false;
     this.consecutiveHitsLanded = 0;
     this.consecutiveHitsTaken = 0;
     this.comboStreak = 0;
     this.hitsTakenCount = 0;
     this.sprintHitsSinceCrit = 0;
     this.critsSinceSprintHit = 0;
+    this.dCritChainCount = 0;
     this.lastCritAt = 0;
     this.recentTradeBalance = 0;
     this.isSprinting = false;
     this.sprintStartedAt = 0;
+    this.sprintStoppedAt = 0;
     this.hopMomentumUntil = 0;
     this.wTapUntil = 0;
     this.sTapUntil = 0;
@@ -267,30 +347,75 @@ class Combat {
     this.crouchDodgeUntil = 0;
     this.hopPhaseUntil = 0;
     this.hopWaitingJump = false;
-    this.flyoutUntil = 0;
-    this.baitUntil = 0;
-    this.waitForEnemyCritUntil = 0;
     this.prussoHitSelectUntil = 0;
-    this.comboBreakUntil = 0;
+    this.sHoldDeflectUntil = 0;
+    this.turnbackUntil = 0;
+    this.threeBlockerUntil = 0;
+    this.doubleJumpPending = false;
+    this.doubleJumpAt = 0;
+    this.fallingTicks = 0;
+    this.fallDistanceEst = 0;
+    this.lastSwapResetAt = 0;
+    this.lastHeldItemKey = '';
+    this.offBeatCritUntil = 0;
+    this.risingKBHoldUntil = 0;
     this.strafeDirection = null;
     this.strafeUntil = 0;
     this.aimInitialized = false;
     this.aimVelYaw = 0;
     this.aimVelPitch = 0;
-    this.aimSlipUntil = 0;
     this.prevTargetVel = null;
     this.prevTargetId = null;
     this.bot.clearControlStates();
   }
 
-  getHeldWeaponCooldown() {
-    const name = this.bot.heldItem?.name;
-    if (!name) return DEFAULT_COOLDOWN_MS;
-    return WEAPON_COOLDOWNS[name] || DEFAULT_COOLDOWN_MS;
+  getWeaponStats(itemName) {
+    if (!itemName) return WEAPON_TABLE.unarmed;
+    return WEAPON_TABLE[itemName] || WEAPON_TABLE.unarmed;
   }
 
-  getCooldownProgress() {
-    return Math.min(1.0, (Date.now() - this.lastAttackAt) / this.getHeldWeaponCooldown());
+  getHeldWeaponCooldown() {
+    return this.getWeaponStats(this.bot.heldItem?.name).cooldownMs;
+  }
+
+  getElapsedSinceCooldownReset(now = Date.now()) {
+    const resetAt = Math.max(this.lastAttackAt, this.lastSwapResetAt);
+    return Math.max(0, now - resetAt);
+  }
+
+  getCooldownProgress(now = Date.now()) {
+    return Math.min(1.0, this.getElapsedSinceCooldownReset(now) / this.getHeldWeaponCooldown());
+  }
+
+  getWeaponCooldownProgress(itemName, now = Date.now()) {
+    const stats = this.getWeaponStats(itemName);
+    return Math.min(1.0, this.getElapsedSinceCooldownReset(now) / stats.cooldownMs);
+  }
+
+  /**
+   * Same-tick hotbar slot lookup:
+   * On MC 1.9–1.21.11, sending SetCarriedItemPacket resets server attackStrengthTicker = 0,
+   * so swapping into a heavier damage weapon right before attack() causes a 0.2x WEAK HIT.
+   * Therefore we keep our main weapon steady for full-damage crits/combos and ONLY quick-swap
+   * to a hotbar Axe to instantly disable an active enemy shield (which works at 0% cooldown).
+   */
+  findAttributeSwapSlot(ctx) {
+    if (!this.bot.inventory?.slots || typeof this.bot.setQuickBarSlot !== 'function') return -1;
+    const currentQuickBar = typeof this.bot.quickBarSlot === 'number' ? this.bot.quickBarSlot : -1;
+    if (currentQuickBar < 0 || currentQuickBar > 8) return -1;
+    if (!ctx.targetShielding || ctx.shieldDisabled) return -1;
+
+    for (let i = 0; i < 9; i++) {
+      if (i === currentQuickBar) continue;
+      const item = this.bot.inventory.slots[36 + i];
+      if (!item?.name) continue;
+      const stats = this.getWeaponStats(item.name);
+      if (stats.category === 'axe') {
+        return i;
+      }
+    }
+
+    return -1;
   }
 
   getTargetHurtTimeRemaining() {
@@ -317,22 +442,20 @@ class Combat {
       this.comboStreak = 0;
       this.hitsTakenCount += 1;
       this.critsSinceSprintHit = 0;
+      this.dCritChainCount = 0;
       this.recentTradeBalance = Math.max(-5, this.recentTradeBalance - 1);
       this.doubleCritReady = false;
       this.pCritAvailable = true;
+      this.ai.recordTradeOutcome(false);
 
-      // Note 8 & Note 13: Enemy hit landed — immediately cancel wait timers so we counter-hit!
-      this.waitForEnemyCritUntil = 0;
       this.prussoHitSelectUntil = 0;
-      this.baitUntil = 0;
+      this.sHoldDeflectUntil = 0;
 
-      // Reverse Deflection window
       if (this.hasTechnique('reverseDeflect') && now - this.lastHitLandedOnTarget < 420) {
         this.reverseDeflectWindow = true;
         this.reverseDeflectUntil = now + 450;
       }
 
-      // Note 1: Smart selective Jump-Reset (high chance in active trades / vs crits / when cooldown >= 45%; skip when combo-locked >= 3 or spacing)
       const hurtDist =
         this.target?.position && this.bot.entity?.position
           ? this.bot.entity.position.distanceTo(this.target.position)
@@ -347,9 +470,8 @@ class Combat {
         this.consecutiveHitsTaken <= 2 &&
         this.bot.entity?.onGround &&
         this.isSprinting &&
-        now >= this.comboBreakUntil &&
         now >= this.sTapUntil &&
-        now >= this.baitUntil &&
+        now >= this.turnbackUntil &&
         !this.bot.isEating &&
         !this.bot.commonsense?.isDoingTask;
 
@@ -358,32 +480,32 @@ class Combat {
           wasTrading || enemyAttackWasCrit || (cooldownNow >= 0.45 && hurtDist <= 3.0)
             ? 0.92
             : hurtDist <= 2.85
-              ? 0.55
-              : 0.25;
+              ? 0.58
+              : 0.28;
         if (Math.random() < jrChance) {
           this.jumpResetTicks = 2;
         }
       }
 
-      // Note 11: Mid-Trade Hit-Select & S-Tap spacing reaction (never lock out fast Jump-Reset counters!)
       if (!this.bot.entity?.onGround || this.jumpResetTicks > 0) {
-        this.hitSelectUntil = this.jumpResetTicks > 0 && cooldownNow < 0.80 ? now + 140 : 0;
+        this.hitSelectUntil = this.jumpResetTicks > 0 && cooldownNow < 0.82 ? now + 95 : 0;
       } else if (
         this.hasTechnique('hitSelect') &&
+        this.ai.opponentStyle !== 'scritter' &&
         this.target?.position &&
         this.bot.entity?.position
       ) {
         const dist = this.bot.entity.position.distanceTo(this.target.position);
-        if (dist <= 3.3 && (wasTrading || now - this.lastAttackAt > 220)) {
-          this.hitSelectUntil = now + 380;
-          if (this.hasTechnique('sTap') && dist < 2.35) {
-            this.sTapUntil = Math.max(this.sTapUntil, now + 115);
+        if (dist <= 3.25 && (wasTrading || now - this.lastAttackAt > 220)) {
+          this.hitSelectUntil = now + 155;
+          if (this.hasTechnique('sTap') && dist < 2.25) {
+            this.sTapUntil = Math.max(this.sTapUntil, now + 90);
           }
         }
       }
 
-      if (this.hasTechnique('crouchDodge') && this.ai.opponentStyle === 'crit_spammer') {
-        this.crouchDodgeUntil = now + 45;
+      if (this.hasTechnique('crouchDodge') && (this.ai.opponentStyle === 'crit_spammer' || (this.bot.health ?? 20) <= 10)) {
+        this.crouchDodgeUntil = now + 60;
       }
       return;
     }
@@ -391,6 +513,7 @@ class Combat {
     if (this.target && entity.id === this.target.id) {
       this.lastTargetHurtAt = now;
       this.consecutiveHitsTaken = 0;
+      this.ai.onTargetDamaged?.(entity);
     }
   }
 
@@ -429,9 +552,41 @@ class Combat {
     const targetPos = targetEntity?.position || null;
     const distance = botPos && targetPos ? botPos.distanceTo(targetPos) : Infinity;
 
+    const heldSlot = typeof this.bot.quickBarSlot === 'number' ? this.bot.quickBarSlot : -1;
+    const heldKey = `${heldSlot}:${this.bot.heldItem?.name || 'unarmed'}`;
+    if (this.lastHeldItemKey && this.lastHeldItemKey !== heldKey) {
+      // Cross-tick item switch (e.g. equip/eat/pot) resets server attackStrengthTicker
+      this.lastSwapResetAt = now;
+    }
+    this.lastHeldItemKey = heldKey;
+
     const botVelY = this.bot.entity?.velocity?.y ?? 0;
     const botOnGround = Boolean(this.bot.entity?.onGround);
-    const isFallingForCrit = !botOnGround && botVelY < -0.07;
+    const botInWater = Boolean(this.bot.entity?.isInWater || this.bot.entity?.isInLava);
+
+    if (botOnGround || botInWater || botVelY >= 0) {
+      this.fallingTicks = 0;
+      this.fallDistanceEst = 0;
+    } else {
+      this.fallingTicks += 1;
+      this.fallDistanceEst += Math.abs(botVelY);
+    }
+
+    // Mineflayer emits physicsTick BEFORE updatePosition sends this tick's movement packet.
+    // Requiring !botOnGround, velocity.y < -0.18, fallingTicks >= 3, and fallDistanceEst >= 0.30
+    // guarantees Tick 8+ (-0.2277) so the server already has fallDistance >= 0.228 from Tick 6+7!
+    const isFallingForCrit =
+      !botOnGround &&
+      !botInWater &&
+      botVelY < FALLING_CRIT_VEL_Y &&
+      this.fallingTicks >= 3 &&
+      this.fallDistanceEst >= 0.30;
+
+    if (!this.wasOnGround && botOnGround && this.doubleJumpPending) {
+      this.doubleJumpPending = false;
+      this.doubleJumpAt = now + 45;
+    }
+    this.wasOnGround = botOnGround;
 
     const targetVelY = targetEntity?.velocity?.y ?? 0;
     const targetOnGround = Boolean(targetEntity?.onGround ?? true);
@@ -447,16 +602,23 @@ class Combat {
       this.bot.utils?.isPotting
     );
 
-    const targetShielding = Boolean(
-      targetEntity &&
-      targetEntity.metadata?.[8] === 3 &&
-      targetEntity.equipment?.[1]?.name === 'shield'
-    );
+    const targetHandFlags = Number(targetEntity?.metadata?.[8] ?? 0);
+    const targetUsingHand = (targetHandFlags & 0x01) !== 0;
+    const targetActiveOffhand = (targetHandFlags & 0x02) !== 0;
+    const targetActiveItem = targetActiveOffhand
+      ? targetEntity?.equipment?.[1]?.name
+      : (targetEntity?.equipment?.[0]?.name || targetEntity?.heldItem?.name);
+    const targetShielding = Boolean(targetUsingHand && targetActiveItem === 'shield');
+    const targetUsingNonShield = Boolean(targetUsingHand && targetActiveItem !== 'shield');
 
-    const cooldownProgress = this.getCooldownProgress();
-    const cooldownReady = cooldownProgress >= COOLDOWN_THRESHOLD && this.getTargetHurtTimeRemaining() === 0;
-    const pickHitReady = cooldownProgress >= PICK_HIT_THRESHOLD && cooldownProgress < 0.90;
-    const weakHitReady = cooldownProgress >= WEAK_HIT_THRESHOLD;
+    const cooldownProgress = this.getCooldownProgress(now);
+    const hurtClear = this.getTargetHurtTimeRemaining() === 0;
+    const cooldownReady = cooldownProgress >= COOLDOWN_THRESHOLD && hurtClear;
+    const critCooldownReady = cooldownProgress >= CRIT_COOLDOWN_THRESHOLD && hurtClear;
+    const burstCooldownReady = cooldownProgress >= BURST_COOLDOWN_THRESHOLD && hurtClear;
+    const fastAttackReady = cooldownProgress >= FAST_ATTACK_THRESHOLD && hurtClear;
+    const pickHitReady = cooldownProgress >= PICK_HIT_THRESHOLD && hurtClear;
+    const weakHitReady = cooldownProgress >= WEAK_HIT_THRESHOLD && hurtClear;
     const targetAimingAtMe = this.isTargetAimingAtBot(botPos, targetEntity);
     const recentlyHit = now - this.lastHurtAt < 450;
     const holdingCombo = this.consecutiveHitsLanded >= 1 && !recentlyHit;
@@ -470,7 +632,9 @@ class Combat {
       botPos,
       botVelY,
       botOnGround,
+      botInWater,
       isFallingForCrit,
+      fallDistanceEst: this.fallDistanceEst,
       sprintRampMs,
       targetEntity,
       targetPos,
@@ -489,8 +653,12 @@ class Combat {
       doingTask: Boolean(this.bot.commonsense?.isDoingTask),
       hasOffHandShield: offHandItem?.name === 'shield',
       targetShielding,
+      targetUsingNonShield,
       cooldownProgress,
       cooldownReady,
+      critCooldownReady,
+      burstCooldownReady,
+      fastAttackReady,
       pickHitReady,
       weakHitReady,
       recentlyHit,
@@ -501,32 +669,51 @@ class Combat {
     const tactics = this.ai.decideTactics(baseCtx);
     this.mode = tactics.mode;
 
-    if (tactics.triggerFlyout && this.hasTechnique('flyout')) {
-      this.flyoutUntil = now + 220;
-      this.lastFlyoutAt = now;
+    if (tactics.useOffBeatCrit && now - this.lastOffBeatCritAt > 1100 && now > this.offBeatCritUntil) {
+      this.offBeatCritUntil = now + (tactics.offBeatDelayMs || 75);
+      this.lastOffBeatCritAt = now;
     }
 
-    if (tactics.triggerBait && this.hasTechnique('baitWhiff')) {
-      this.baitUntil = now + 110;
+    if (tactics.holdForRisingKB && !targetOnGround && now - this.lastRisingKBHoldAt > 750 && now > this.risingKBHoldUntil) {
+      this.risingKBHoldUntil = now + 85;
+      this.lastRisingKBHoldAt = now;
+    } else if (targetOnGround) {
+      this.risingKBHoldUntil = 0;
     }
 
-    if (tactics.waitForEnemyCrit && now - this.lastWaitForCritArmAt > 900) {
-      this.waitForEnemyCritUntil = now + 150;
-      this.lastWaitForCritArmAt = now;
+    if (tactics.useSHoldDeflect && this.hasTechnique('sHoldDeflect')) {
+      this.sHoldDeflectUntil = now + 90;
     }
 
-    if (tactics.usePrussoHitSelect && this.hasTechnique('prussoHitSelect') && now - this.lastPrussoArmAt > 900) {
-      this.prussoHitSelectUntil = now + 135;
+    if (tactics.useTurnback && this.hasTechnique('turnback')) {
+      this.turnbackUntil = now + 100;
+      this.turnbackSide = this.strafeDirection === 'left' ? -1 : 1;
+    }
+
+    if (tactics.useThreeBlocker && this.hasTechnique('threeBlocker')) {
+      if (now >= this.threeBlockerUntil) {
+        this.threeBlockerUntil = now + 220;
+      }
+    }
+    if (now < this.threeBlockerUntil && (tactics.opponentWhiffedRecently || tactics.enemyOnCooldown || distance > 3.65 || distance < 2.75)) {
+      this.threeBlockerUntil = 0;
+    }
+
+    if (now < this.sHoldDeflectUntil && (tactics.opponentWhiffedRecently || tactics.enemyOnCooldown)) {
+      this.sHoldDeflectUntil = 0;
+    }
+
+    if (tactics.useDoubleJump && this.hasTechnique('doubleJump') && botOnGround && !this.doubleJumpPending) {
+      this.doubleJumpPending = true;
+    }
+
+    if (tactics.usePrussoHitSelect && this.hasTechnique('prussoHitSelect') && now - this.lastPrussoArmAt > 850) {
+      this.prussoHitSelectUntil = now + 100;
       this.lastPrussoArmAt = now;
     }
 
-    if (tactics.useComboBreakReset && this.hasTechnique('comboBreak') && now - this.lastComboBreakAt > 950) {
-      this.comboBreakUntil = now + 165;
-      this.lastComboBreakAt = now;
-    }
-
     if (tactics.delaySprintHit && now > this.delayedSprintHitUntil && now - this.lastAttackAt > 500) {
-      this.delayedSprintHitUntil = now + 130;
+      this.delayedSprintHitUntil = now + 75;
     }
 
     return {
@@ -536,38 +723,8 @@ class Combat {
   }
 
   /**
-   * Trigger a realistic, rare Tier-1 human aim slip ONLY under hard stress.
-   */
-  maybeTriggerHumanSlip(ctx, lateralAccel, rawYawDiff) {
-    if (!this.humanAim.enabled || this.humanAim.missMultiplier <= 0) return;
-    if (ctx.now < this.aimSlipUntil) return;
-    if (ctx.now - this.lastAimSlipAt < 1800) return;
-    if (ctx.distance > 3.2) return;
-
-    const mult = this.humanAim.missMultiplier;
-    let slipChance = 0;
-
-    if (lateralAccel > 0.22 && ctx.distance < 2.65) {
-      slipChance = 0.085 * mult;
-    } else if (ctx.distance < 1.75 || (ctx.mode === 'doubleCrit' && ctx.distance < 2.1)) {
-      slipChance = 0.075 * mult;
-    } else if (ctx.recentlyHit && !ctx.botOnGround) {
-      slipChance = 0.06 * mult;
-    } else if (Math.abs(rawYawDiff) > 0.95) {
-      slipChance = 0.08 * mult;
-    }
-
-    if (slipChance > 0 && Math.random() < slipChance) {
-      const side = Math.random() < 0.5 ? -1 : 1;
-      this.aimSlipYaw = side * (0.24 + Math.random() * 0.11);
-      this.aimSlipPitch = (Math.random() - 0.5) * 0.14;
-      this.aimSlipUntil = ctx.now + 130;
-      this.lastAimSlipAt = ctx.now;
-    }
-  }
-
-  /**
-   * Tier-1 Humanoid Spring-Damped Aim Controller.
+   * High-Precision Zero-Whiff Spring-Damped Aim Controller.
+   * Locks cleanly onto opponent center-mass hitbox with velocity lead and zero fake slips.
    */
   updateAim(ctx) {
     if (ctx.isBusy || !ctx.targetPos || !ctx.botPos || !this.bot.entity) return;
@@ -595,14 +752,15 @@ class Combat {
     this.prevTargetVel = vel ? { x: vel.x, y: vel.y, z: vel.z } : null;
     this.prevTargetId = targetId;
 
-    this.aimNoisePhase += 0.24;
+    this.aimNoisePhase += 0.22;
 
-    let aimHeight = 1.32 + Math.sin(this.aimNoisePhase * 0.65) * 0.11;
+    // Tight center-mass hitbox aim (no drifting off hitbox edge!)
+    let aimHeight = 1.32 + Math.sin(this.aimNoisePhase * 0.5) * 0.04;
     if (ctx.targetRising) aimHeight += 0.14;
-    else if (ctx.useCrouchDodge || ctx.distance < 1.8) aimHeight -= 0.08;
+    else if (ctx.useCrouchDodge || ctx.distance < 1.8) aimHeight -= 0.06;
 
-    const leadDamp = lateralAccel > 0.18 ? 0.25 : 1.0;
-    const leadScale = (ctx.targetRetreating ? 0.80 : 0.55) * leadDamp;
+    const leadDamp = lateralAccel > 0.20 ? 0.35 : 1.0;
+    const leadScale = (ctx.targetRetreating ? 0.85 : 0.60) * leadDamp;
     const leadX = vel ? vel.x * leadScale : 0;
     const leadZ = vel ? vel.z * leadScale : 0;
     const aimPoint = ctx.targetPos.offset(leadX, aimHeight, leadZ);
@@ -616,8 +774,6 @@ class Combat {
     const idealYaw = Math.atan2(-dx, -dz);
     const idealPitch = clamp(Math.atan2(dy, Math.max(0.05, groundDist)), -1.45, 1.45);
 
-    const rawYawDiff = normalizeAngle(idealYaw - this.aimYaw);
-
     if (!this.humanAim.enabled) {
       this.aimYaw = idealYaw;
       this.aimPitch = idealPitch;
@@ -627,44 +783,41 @@ class Combat {
       return;
     }
 
-    this.maybeTriggerHumanSlip(ctx, lateralAccel, rawYawDiff);
-
-    const slipActive = ctx.now < this.aimSlipUntil;
-    const targetYaw = slipActive ? normalizeAngle(idealYaw + this.aimSlipYaw) : idealYaw;
-    const targetPitch = slipActive ? clamp(idealPitch + this.aimSlipPitch, -1.45, 1.45) : idealPitch;
+    // Only apply turnback yaw cut when NOT ready to swing so we never whiff a swing!
+    const turnbackActive = ctx.now < this.turnbackUntil && !ctx.cooldownReady;
+    const turnbackOffset = turnbackActive ? this.turnbackSide * 0.45 : 0;
+    const targetYaw = normalizeAngle(idealYaw + turnbackOffset);
+    const targetPitch = idealPitch;
 
     const errYaw = normalizeAngle(targetYaw - this.aimYaw);
     const errPitch = targetPitch - this.aimPitch;
     const absErr = Math.abs(errYaw);
 
-    let stiffnessYaw = 0.72;
-    let dampingYaw = 0.14;
-    let maxStepYaw = 0.50;
+    let stiffnessYaw = 0.86;
+    let dampingYaw = 0.12;
+    let maxStepYaw = 0.90;
 
-    if (absErr > 0.90) {
-      stiffnessYaw = 0.66;
-      dampingYaw = 0.22;
+    if (absErr > 0.85) {
+      stiffnessYaw = 0.82;
+      dampingYaw = 0.14;
+      maxStepYaw = 1.25;
+    } else if (absErr > 0.25) {
+      stiffnessYaw = 0.85;
+      dampingYaw = 0.12;
       maxStepYaw = 1.05;
-    } else if (absErr > 0.30) {
-      stiffnessYaw = 0.64;
-      dampingYaw = 0.18;
-      maxStepYaw = 0.72;
     }
 
-    const stiffnessPitch = 0.62;
-    const dampingPitch = 0.16;
-    const maxStepPitch = 0.55;
+    const stiffnessPitch = 0.80;
+    const dampingPitch = 0.14;
+    const maxStepPitch = 0.78;
 
     const stepYaw = clamp(this.aimVelYaw * dampingYaw + errYaw * stiffnessYaw, -maxStepYaw, maxStepYaw);
     const stepPitch = clamp(this.aimVelPitch * dampingPitch + errPitch * stiffnessPitch, -maxStepPitch, maxStepPitch);
     this.aimVelYaw = stepYaw;
     this.aimVelPitch = stepPitch;
 
-    const microYaw = absErr < 0.22 ? Math.sin(this.aimNoisePhase * 1.9) * 0.008 : 0;
-    const microPitch = Math.abs(errPitch) < 0.22 ? Math.cos(this.aimNoisePhase * 1.3) * 0.006 : 0;
-
-    this.aimYaw = normalizeAngle(this.aimYaw + stepYaw + microYaw);
-    this.aimPitch = clamp(this.aimPitch + stepPitch + microPitch, -1.48, 1.48);
+    this.aimYaw = normalizeAngle(this.aimYaw + stepYaw);
+    this.aimPitch = clamp(this.aimPitch + stepPitch, -1.48, 1.48);
 
     const eyePos = ctx.botPos.offset(0, eyeHeight, 0);
     const lookPoint = eyePos.offset(
@@ -679,9 +832,7 @@ class Combat {
   }
 
   /**
-   * Momentum-aware, trade-winning strafe controller:
-   * - Zero diagonal walking when locking pure straight-line combos or approaches
-   * - Snappy lateral steps when stealing trade angles, dodging rushes/crits, flanking shields, or escaping 1vN
+   * Strafe Resistance & Close-Range Angle-Stealing Controller.
    */
   updateStrafe(ctx) {
     if (!ctx.useStrafe && !(ctx.crowd?.isOutnumbered && ctx.crowd.escapeVector)) {
@@ -695,33 +846,36 @@ class Combat {
       const rightZ = -Math.sin(yaw);
       const dotRight = ctx.crowd.escapeVector.x * rightX + ctx.crowd.escapeVector.z * rightZ;
       this.strafeDirection = dotRight >= 0 ? 'right' : 'left';
-      this.strafeUntil = ctx.now + 200;
+      this.strafeUntil = ctx.now + 190;
       this.bot.setControlState('left', this.strafeDirection === 'left');
       this.bot.setControlState('right', this.strafeDirection === 'right');
       return;
     }
 
+    const dynamicInterval = Math.round(280 - (ctx.weights?.strafe || 0.5) * 90);
+
     if (ctx.flankerClose) {
       if (ctx.now >= this.strafeUntil || !this.strafeDirection) {
         this.strafeDirection = this.strafeDirection === 'left' ? 'right' : 'left';
-        this.strafeUntil = ctx.now + 460;
+        this.strafeUntil = ctx.now + dynamicInterval + 140;
       }
     } else if (ctx.mode === 'shieldBreak' || ctx.useDCritBackStab) {
-      // Keep consistent flank direction to slip behind shields / back-stabs
       if (!this.strafeDirection || ctx.now >= this.strafeUntil) {
-        this.strafeDirection = this.strafeDirection || (Math.random() < 0.5 ? 'left' : 'right');
-        this.strafeUntil = ctx.now + 360;
+        this.strafeDirection = this.strafeDirection || (this.botIndex % 2 === 0 ? 'left' : 'right');
+        this.strafeUntil = ctx.now + dynamicInterval + 80;
       }
-    } else if (
-      this.hasTechnique('deflectStrafe') &&
-      ctx.now - this.lastDeflectAt > 250
-    ) {
+    } else if (ctx.useSidesweep || ctx.useFollowupSweep) {
+      if (!this.strafeDirection || ctx.now >= this.strafeUntil) {
+        this.strafeDirection = this.strafeDirection === 'left' ? 'right' : 'left';
+        this.strafeUntil = ctx.now + Math.max(150, dynamicInterval - 40);
+      }
+    } else if (this.hasTechnique('deflectStrafe') && ctx.now - this.lastDeflectAt > dynamicInterval) {
       this.strafeDirection = this.strafeDirection === 'left' ? 'right' : 'left';
-      this.strafeUntil = ctx.now + 260;
+      this.strafeUntil = ctx.now + dynamicInterval;
       this.lastDeflectAt = ctx.now;
     } else if (!this.strafeDirection || ctx.now >= this.strafeUntil) {
       this.strafeDirection = this.strafeDirection === 'left' ? 'right' : 'left';
-      this.strafeUntil = ctx.now + 260;
+      this.strafeUntil = ctx.now + dynamicInterval;
     }
 
     this.bot.setControlState('left', this.strafeDirection === 'left');
@@ -736,24 +890,31 @@ class Combat {
   }
 
   /**
-   * Note 4, 6 & 7: 20Hz-aligned post-hit sprint reset selector.
-   * Immediately drops sprint/forward after landing a grounded hit so at least 1-2 physics
-   * ticks reset sprint cleanly before rebuilding full sprint KB for the next swing.
+   * 40% KB Sprint Reset Selector tuned for rapid combo -> crit transitions.
    */
   schedulePostHitTap(ctx) {
-    if (ctx.useSprintCrit || ctx.useSprintSweep || ctx.useDCritBackStab) {
+    if (
+      ctx.useAgroCritSpam ||
+      ctx.useCritChase ||
+      ctx.useSprintCrit ||
+      ctx.useSprintSweep ||
+      ctx.useDCritBackStab ||
+      ctx.useFallingSprintHit ||
+      ctx.useNoKBCrit
+    ) {
       return;
     }
 
     const ping = this.bot.players[this.targetUsername]?.ping || 0;
     const dist = ctx.distance;
-    const pingOffset = ping < 50 ? 0 : ping < 100 ? 15 : ping < 200 ? 30 : 45;
+    const pingOffset = ping < 50 ? 0 : ping < 100 ? 15 : ping < 200 ? 28 : 42;
 
     if (
+      ctx.opponentStyle !== 'scritter' &&
       this.hasTechnique('sTap') &&
-      (ctx.opponentJumpResetDetected || dist <= 2.35 || (this.consecutiveHitsLanded >= 2 && dist <= 2.48))
+      (ctx.opponentJumpResetDetected || dist <= 2.25 || (this.consecutiveHitsLanded >= 2 && dist <= 2.40))
     ) {
-      const sDuration = Math.min(185, (dist <= 1.85 ? 155 : 130) + pingOffset);
+      const sDuration = Math.min(160, (dist <= 1.85 ? 135 : 110) + pingOffset);
       this.sTapUntil = ctx.now + sDuration;
       this.bot.setControlState('forward', false);
       this.setSprintState(false);
@@ -761,32 +922,37 @@ class Combat {
       return;
     }
 
-    if (this.hasTechnique('pausingWTap') && dist <= 2.68) {
-      this.wTapUntil = ctx.now + 125 + pingOffset;
+    if (ctx.sprintResetStyle === 'pausingWTap' && this.hasTechnique('pausingWTap') && dist <= 2.68) {
+      this.wTapUntil = ctx.now + 110 + pingOffset;
       this.bot.setControlState('forward', false);
       this.setSprintState(false);
       return;
     }
 
     if (this.hasTechnique('wTap')) {
-      this.wTapUntil = ctx.now + 90 + pingOffset;
+      this.wTapUntil = ctx.now + 78 + pingOffset;
       this.bot.setControlState('forward', false);
       this.setSprintState(false);
     }
   }
 
   updateMovement(ctx) {
-    if (!this.following || !this.inCombat || ctx.isEating || !ctx.targetPos || !ctx.botPos) {
+    if (!this.following || !this.inCombat || ctx.isEating || !ctx.botPos) {
       return;
     }
 
-    if (ctx.mode === 'flyout' && ctx.now < this.flyoutUntil) {
-      this.bot.setControlState('forward', false);
+    if (!ctx.targetPos || !ctx.targetEntity) {
+      this.bot.clearControlStates();
       this.setSprintState(false);
-      this.bot.setControlState('back', true);
-      this.bot.setControlState('jump', ctx.botOnGround);
-      this.updateStrafe(ctx);
       return;
+    }
+
+    if (
+      this.bot.isUsingHeldItem &&
+      (ctx.hasOffHandShield || this.bot.heldItem?.name === 'shield') &&
+      (ctx.cooldownProgress >= 0.55 || ctx.winningTrade || ctx.useAgroCritSpam)
+    ) {
+      this.bot.deactivateItem();
     }
 
     const shouldSneak =
@@ -794,30 +960,89 @@ class Combat {
       (ctx.now < this.crouchDodgeUntil || ctx.useCrouchDodge);
     this.bot.setControlState('sneak', shouldSneak);
 
-    // 1. Vertical jump decisions (disciplined timed crits + true runner lunges — NO random approach jumps!)
     const readyForOptimalLunge =
-      ctx.sprintRampMs >= 140 ||
+      ctx.sprintRampMs >= 120 ||
       ctx.now < this.hopMomentumUntil ||
-      ctx.distance > 4.6;
+      ctx.distance > 4.3;
+
+    const weaponCooldownMs = this.getHeldWeaponCooldown();
+    const optimalCritJumpProgress = clamp((weaponCooldownMs - 420) / weaponCooldownMs, 0.34, 0.76);
 
     const wantsCritMode =
-      ctx.mode === 'crit' || ctx.mode === 'doubleCrit' || ctx.useHopCrit;
+      !ctx.stayGroundedForTrade &&
+      (ctx.useAgroCritSpam ||
+        ctx.mode === 'crit' ||
+        ctx.mode === 'doubleCrit' ||
+        ctx.useLungeDCrit ||
+        ctx.useHopCrit ||
+        ctx.usePCrit ||
+        ctx.useUppercut);
     const canJumpCritNow =
-      wantsCritMode && (ctx.safeToJumpCrit || ctx.useNoKBCrit || this.doubleCritReady);
+      wantsCritMode &&
+      (ctx.useAgroCritSpam || ctx.now >= this.offBeatCritUntil) &&
+      (ctx.useAgroCritSpam ||
+        ctx.safeToJumpCrit ||
+        ctx.useLungeDCrit ||
+        ctx.useNoKBCrit ||
+        ctx.usePCrit ||
+        ctx.useUppercut ||
+        ctx.useDCritBackStab ||
+        ctx.mode === 'crit' ||
+        ctx.mode === 'doubleCrit' ||
+        this.doubleCritReady);
 
-    // Jump at >=40% cooldown (or >=35% when chaining doubleCrit) so apex + fall aligns with 95-100% sword charge
     if (this.jumpResetTicks > 0) {
       this.jumpResetTicks -= 1;
       this.bot.setControlState('jump', true);
     } else if (
+      ctx.useCritChase &&
+      ctx.botOnGround &&
+      ctx.cooldownProgress >= Math.min(0.32, optimalCritJumpProgress) &&
+      ctx.distance <= 4.35
+    ) {
+      this.hopWaitingJump = false;
+      this.bot.setControlState('jump', true);
+    } else if (
+      ctx.useAgroCritSpam &&
+      ctx.botOnGround &&
+      ctx.cooldownProgress >= optimalCritJumpProgress &&
+      ctx.distance <= 3.55
+    ) {
+      this.hopWaitingJump = false;
+      this.bot.setControlState('jump', true);
+    } else if (
+      ctx.botOnGround &&
+      this.doubleJumpAt > 0 &&
+      ctx.now >= this.doubleJumpAt &&
+      ctx.distance > 2.8 &&
+      ctx.distance <= 5.5
+    ) {
+      this.doubleJumpAt = 0;
+      this.bot.setControlState('jump', true);
+    } else if (
+      ctx.useUppercut &&
+      ctx.botOnGround &&
+      ctx.targetRising &&
+      ctx.distance <= 3.05 &&
+      ctx.cooldownProgress >= Math.max(0.38, optimalCritJumpProgress)
+    ) {
+      this.bot.setControlState('jump', true);
+    } else if (
+      ctx.usePCrit &&
+      ctx.botOnGround &&
+      ctx.distance <= 2.95 &&
+      ctx.cooldownProgress >= Math.max(0.38, optimalCritJumpProgress)
+    ) {
+      this.bot.setControlState('jump', true);
+    } else if (
       canJumpCritNow &&
       ctx.botOnGround &&
-      (ctx.cooldownProgress >= 0.40 || (this.doubleCritReady && ctx.cooldownProgress >= 0.35)) &&
-      ctx.distance <= 3.0
+      (ctx.cooldownProgress >= optimalCritJumpProgress || (this.doubleCritReady && ctx.cooldownProgress >= Math.max(0.32, optimalCritJumpProgress - 0.04))) &&
+      ctx.distance <= (ctx.useLungeDCrit ? 3.40 : 3.10)
     ) {
       if (ctx.useHopCrit && !this.hopWaitingJump && ctx.distance > 2.45) {
         this.hopWaitingJump = true;
-        this.hopPhaseUntil = ctx.now + 50;
+        this.hopPhaseUntil = ctx.now + 45;
         this.hopMomentumUntil = ctx.now + 700;
         this.bot.setControlState('jump', false);
       } else {
@@ -825,11 +1050,18 @@ class Combat {
         this.bot.setControlState('jump', true);
       }
     } else if (
-      ctx.useLunge &&
-      ctx.targetActivelyRunning &&
+      ctx.useFallingSprintHit &&
+      ctx.botOnGround &&
+      ctx.targetAirborne &&
+      ctx.distance <= 3.3 &&
+      ctx.cooldownProgress >= 0.45
+    ) {
+      this.bot.setControlState('jump', true);
+    } else if (
+      (ctx.useLunge || ctx.useDoubleJump) &&
       ctx.botOnGround &&
       readyForOptimalLunge &&
-      ctx.distance > 3.9 &&
+      ctx.distance > 3.1 &&
       !ctx.doingTask
     ) {
       this.bot.setControlState('jump', true);
@@ -838,79 +1070,132 @@ class Combat {
       this.bot.setControlState('jump', false);
     }
 
-    // 2. Horizontal movement (edge-of-reach spacing + pure straight-line sprint bursts)
-    const inBait = ctx.now < this.baitUntil;
-    const inComboBreak = ctx.now < this.comboBreakUntil;
+    const inTurnback = ctx.now < this.turnbackUntil;
+    const inSHoldDeflect = ctx.now < this.sHoldDeflectUntil && ctx.distance <= 2.90;
+    const inThreeBlocker = ctx.now < this.threeBlockerUntil && ctx.distance >= 2.80 && ctx.distance <= 3.65;
+    const inThreeBlockerStepBack = inThreeBlocker && ctx.distance <= 3.12;
     const isPassThroughDoubleCrit =
-      (ctx.mode === 'doubleCrit' && ctx.distance <= 1.65) || ctx.useDCritBackStab;
+      ctx.useLungeDCrit ||
+      ctx.useDCritBackStab ||
+      (ctx.mode === 'doubleCrit' && ctx.distance <= 1.95);
+
+    const readyForSprintStrike =
+      !wantsCritMode &&
+      (ctx.botOnGround || ctx.useFallingSprintHit) &&
+      ctx.cooldownProgress >= 0.82 &&
+      ctx.distance <= 3.18 &&
+      !inThreeBlocker &&
+      !inSHoldDeflect &&
+      ctx.now >= this.delayedSprintHitUntil &&
+      !(ctx.allowHitSelect && ctx.now < this.hitSelectUntil) &&
+      !(ctx.holdForRisingKB && ctx.now < this.risingKBHoldUntil);
+
     const inSTap =
+      !readyForSprintStrike &&
+      ctx.opponentStyle !== 'scritter' &&
+      !isPassThroughDoubleCrit &&
+      !ctx.useCritChase &&
       this.hasTechnique('sTap') &&
-      (ctx.now < this.sTapUntil || (ctx.useSTapDeflect && ctx.distance <= 2.25)) &&
+      (ctx.now < this.sTapUntil || (ctx.useSTapDeflect && ctx.distance <= 2.25) || (ctx.useBacksweep && ctx.distance <= 2.45)) &&
       ctx.distance < STAP_MAX_DISTANCE;
-    const closeSpacingFloor = wantsCritMode ? 1.75 : 2.26;
+
+    const closeSpacingFloor = wantsCritMode ? 1.65 : 2.30;
     const inTooCloseSTap =
+      !readyForSprintStrike &&
+      ctx.opponentStyle !== 'scritter' &&
       this.hasTechnique('sTap') &&
       ctx.distance < closeSpacingFloor &&
+      !ctx.useNoKBCrit &&
+      !ctx.useSidesweep &&
+      !ctx.useCritChase &&
+      !(ctx.useAgroCritSpam && ctx.targetCornered) &&
       !ctx.targetActivelyRunning &&
       !ctx.targetBackingInCombo &&
       !isPassThroughDoubleCrit &&
-      (wantsCritMode || ctx.cooldownProgress < 0.62);
+      (wantsCritMode || ctx.cooldownProgress < 0.68);
 
-    const inWTap = ctx.now < this.wTapUntil;
+    const inWTap = !readyForSprintStrike && ctx.now < this.wTapUntil;
     const inDelayedSprintWait = ctx.now < this.delayedSprintHitUntil;
     const inHopPause = this.hopWaitingJump && ctx.now < this.hopPhaseUntil;
 
-    // On downward crit fall, sprint MUST be false so Minecraft registers 1.5x crit instead of sprint hit!
+    // During Sprint-Jump Crit Chase, keep sprint active in midair until starting descent in reach so we catch runners at full speed!
+    // Otherwise drop sprint cleanly BEFORE fallingTicks >= 3 so 1.5x crits NEVER fail due to active sprint!
     const dropSprintForCrit =
-      wantsCritMode &&
+      !ctx.useFallingSprintHit &&
       !ctx.botOnGround &&
-      (ctx.isFallingForCrit || ctx.botVelY < 0.02);
+      (ctx.useCritChase
+        ? (ctx.distance <= 3.35 && (ctx.isFallingForCrit || this.fallingTicks >= 1 || ctx.botVelY < -0.04))
+        : (ctx.isFallingForCrit || this.fallingTicks >= 1 || (wantsCritMode && ctx.botVelY < 0.08) || ctx.cooldownProgress >= 0.72));
 
     const inWReleaseCrit =
       this.hasTechnique('wReleaseCrit') &&
       !ctx.useNoKBCrit &&
+      !ctx.usePCrit &&
       !ctx.useSprintCrit &&
+      !ctx.useFallingSprintHit &&
+      !ctx.useCritChase &&
+      !ctx.targetActivelyRunning &&
+      !ctx.targetLowHp &&
       !isPassThroughDoubleCrit &&
       (ctx.mode === 'crit' || ctx.mode === 'doubleCrit') &&
       !ctx.botOnGround &&
-      (ctx.distance <= 2.25 || ctx.isFallingForCrit);
+      (ctx.distance <= 2.20 || ctx.isFallingForCrit);
 
-    // Hold max-reach sweet-spot (2.52 - 2.90) early in cooldown (< 56%), then full-sprint into hit!
+    // Insane Edge-of-Reach Combo Spacing (2.54 - 2.92):
+    // Hold right at edge of reach early in cooldown (< 0.72), then snap full sprint into hit!
     const inMaxComboHold =
+      !readyForSprintStrike &&
       !wantsCritMode &&
-      (ctx.useMaxComboSpacing || (ctx.mode === 'combo' && ctx.botOnGround)) &&
-      ctx.cooldownProgress < 0.56 &&
+      !ctx.useSidesweep &&
+      !isPassThroughDoubleCrit &&
+      (ctx.useInsaneSpacing || ctx.useMaxComboSpacing || (ctx.mode === 'combo' && ctx.botOnGround)) &&
+      ctx.cooldownProgress < 0.72 &&
       ctx.distance < ctx.sweetSpotMin &&
       !ctx.targetBackingInCombo &&
       !ctx.targetActivelyRunning;
 
     if (ctx.distance >= STAP_TOO_FAR_DISTANCE) {
       this.sTapUntil = 0;
-      this.comboBreakUntil = 0;
+      this.sHoldDeflectUntil = 0;
+      this.threeBlockerUntil = 0;
       this.bot.setControlState('back', false);
       this.bot.setControlState('forward', true);
       this.setSprintState(!ctx.doingTask);
-    } else if (inBait || inComboBreak || inSTap || inTooCloseSTap) {
+    } else if (inTurnback) {
+      this.bot.setControlState('back', false);
+      this.bot.setControlState('forward', true);
+      this.setSprintState(!ctx.doingTask);
+    } else if (inSHoldDeflect || inSTap || inTooCloseSTap || inThreeBlockerStepBack) {
       this.bot.setControlState('forward', false);
       this.setSprintState(false);
       this.bot.setControlState('back', true);
-    } else if (inHopPause || inWTap || inDelayedSprintWait || inWReleaseCrit || inMaxComboHold) {
+    } else if (inThreeBlocker || inHopPause || inWTap || inDelayedSprintWait || inWReleaseCrit || inMaxComboHold) {
       this.bot.setControlState('back', false);
       this.bot.setControlState('forward', false);
       this.setSprintState(false);
-    } else if (ctx.useStraightLine || ctx.aggressiveRush || isPassThroughDoubleCrit || ctx.distance > ctx.sweetSpotMax) {
+    } else if (
+      readyForSprintStrike ||
+      ctx.useNoKBCrit ||
+      ctx.useFallingSprintHit ||
+      ctx.useSidesweep ||
+      ctx.useLungeDCrit ||
+      ctx.useDCritBackStab ||
+      ctx.useStraightLine ||
+      ctx.aggressiveRush ||
+      isPassThroughDoubleCrit ||
+      ctx.distance > ctx.sweetSpotMax
+    ) {
       this.bot.setControlState('back', false);
       this.bot.setControlState('forward', true);
       this.setSprintState(!ctx.doingTask && !dropSprintForCrit);
     } else {
-      const moveForward = ctx.distance > ctx.sweetSpotMin;
+      const moveForward = ctx.distance > ctx.sweetSpotMin || (!wantsCritMode && ctx.cooldownProgress >= 0.82);
       this.bot.setControlState('back', false);
       this.bot.setControlState('forward', moveForward);
       this.setSprintState(!ctx.doingTask && moveForward && !dropSprintForCrit);
     }
 
-    // 3. Technique-only strafing (zero random diagonal walking)
-    if (ctx.useStrafe || (ctx.crowd?.isOutnumbered && ctx.crowd.escapeVector)) {
+    if (ctx.useStrafe || inTurnback || inThreeBlocker || (ctx.crowd?.isOutnumbered && ctx.crowd.escapeVector)) {
       this.updateStrafe(ctx);
     } else {
       this.clearStrafe();
@@ -919,21 +1204,89 @@ class Combat {
 
   shouldSwingNow(ctx) {
     if (ctx.distance > MAX_ATTACK_REACH) return false;
-    if (ctx.mode === 'flyout') return false;
+    if (ctx.now < this.threeBlockerUntil && ctx.distance >= 2.85) return false;
+    if (ctx.now < this.sHoldDeflectUntil && ctx.distance > 2.25) return false;
 
-    const canPickHit = this.hasTechnique('pickHit') && ctx.usePickHit && ctx.pickHitReady;
-    const canWeakHit = this.hasTechnique('weakHit') && ctx.useWeakHit && ctx.weakHitReady;
-    if (!ctx.cooldownReady && !canPickHit && !canWeakHit) return false;
+    // Instant shield disable via hotbar Axe quick-swap doesn't need full charge
+    if (ctx.targetShielding && !ctx.shieldDisabled && this.hasTechnique('attributeSwap')) {
+      const axeSlot = this.findAttributeSwapSlot(ctx);
+      if (axeSlot !== -1) return true;
+    }
 
-    if (ctx.allowHitSelect && ctx.now < this.hitSelectUntil) return false;
-
-    // Note 8: Brief hold while waiting for opponent's falling crit (clears on hit)
-    if (ctx.now < this.waitForEnemyCritUntil) return false;
-
-    // Note 13: Prusso Hit-Select — let opponent hit us mid-air, then slam them while falling
+    // Prusso Hit-Select: let airborne opponent swing/fall below us first before slamming falling 1.5x crit
     if (ctx.now < this.prussoHitSelectUntil && !ctx.recentlyHit && ctx.botVelY > -0.24) {
       return false;
     }
+
+    const wantsTimedCrit =
+      !ctx.useFallingSprintHit &&
+      !ctx.stayGroundedForTrade &&
+      (ctx.useAgroCritSpam ||
+        ctx.mode === 'crit' ||
+        ctx.mode === 'doubleCrit' ||
+        ctx.useLungeDCrit ||
+        ctx.useHopCrit ||
+        ctx.usePCrit ||
+        ctx.useUppercut);
+
+    // Off-beat delay after >=3 predictable crits: pause grounded before finishing setup (never during Agro Crit Spam)
+    if (!ctx.useAgroCritSpam && ctx.now < this.offBeatCritUntil && ctx.botOnGround && ctx.distance <= 2.95) {
+      return false;
+    }
+
+    // Never swing mid-jump while rising or before Tick 8 falling crit threshold;
+    // and never fall back to a grounded non-crit swing when intending a timed crit (except edge-reach runner snipe!)
+    if (wantsTimedCrit || ctx.isFallingForCrit) {
+      if (!ctx.botOnGround && !ctx.isFallingForCrit) {
+        return false;
+      }
+      if (ctx.botOnGround) {
+        const allowRunnerSnipe =
+          (ctx.useCritChase || ctx.targetActivelyRunning) &&
+          ctx.distance >= 2.65 &&
+          this.isSprinting &&
+          this.bot.controlState?.sprint &&
+          ctx.cooldownReady;
+        if (!allowRunnerSnipe) {
+          return false;
+        }
+      }
+      if (ctx.preferFullChargeBurst && !ctx.targetActivelyRunning && !ctx.useCritChase && ctx.distance <= 2.70) {
+        if (!ctx.burstCooldownReady) return false;
+      } else if (!ctx.critCooldownReady) {
+        return false;
+      }
+      return true;
+    }
+
+    // If airborne from a jump/knockup, hold until isFallingForCrit so we crit instead of weak-hitting!
+    if (!ctx.botOnGround && !ctx.useFallingSprintHit) {
+      return false;
+    }
+
+    // Pro KB control: wait split-second if target is falling onto floor for clean rising knockback!
+    if (
+      ctx.holdForRisingKB &&
+      ctx.now < this.risingKBHoldUntil &&
+      ctx.botOnGround &&
+      !ctx.targetOnGround &&
+      ctx.distance <= 2.80
+    ) {
+      return false;
+    }
+
+    const heldCategory = this.getWeaponStats(this.bot.heldItem?.name).category;
+    const canFastSwordAttack = Boolean(
+      !wantsTimedCrit &&
+      heldCategory === 'sword' &&
+      ctx.preferFastAttack &&
+      ctx.fastAttackReady &&
+      ctx.botOnGround
+    );
+    const groundedReady = ctx.preferFullChargeBurst ? ctx.burstCooldownReady : ctx.cooldownReady;
+    if (!groundedReady && !canFastSwordAttack) return false;
+
+    if (ctx.allowHitSelect && ctx.now < this.hitSelectUntil) return false;
 
     if (ctx.now < this.delayedSprintHitUntil) return false;
 
@@ -944,17 +1297,6 @@ class Combat {
       ctx.distance < 2.85
     ) {
       return false;
-    }
-
-    // Strictly time crits on downward fall (pure jump timing via setControlState, no packets)
-    const wantsTimedCrit =
-      ctx.mode === 'crit' ||
-      ctx.mode === 'doubleCrit' ||
-      ctx.useHopCrit;
-    if (wantsTimedCrit && !ctx.botOnGround && !ctx.isFallingForCrit) {
-      if (!ctx.targetActivelyRunning && !ctx.usePickHit && ctx.distance <= MAX_ATTACK_REACH) {
-        return false;
-      }
     }
 
     if (this.hasTechnique('uppercut') && (ctx.targetLanding || ctx.targetRising) && ctx.distance <= MAX_ATTACK_REACH) {
@@ -969,30 +1311,53 @@ class Combat {
     if (!ctx.targetEntity || !ctx.botPos) return;
     if (!this.shouldSwingNow(ctx)) return;
 
-    // Tier-1 Humanoid FOV & Whiff Check
+    // Zero-Whiff Hitbox Alignment Guard:
     if (this.humanAim.enabled && this.aimInitialized) {
       const hitboxHalfAngle = Math.atan2(0.42, Math.max(0.8, ctx.distance));
-      const hitboxCone = Math.max(0.21, hitboxHalfAngle + 0.06);
-      const slipActive = ctx.now < this.aimSlipUntil;
-      const offYaw = this.aimErrorYaw > hitboxCone;
-      const offPitch = this.aimErrorPitch > Math.max(0.34, hitboxCone * 1.4);
-
-      if (!slipActive && (this.aimErrorYaw > hitboxCone + 0.14 || this.aimErrorPitch > 0.50)) {
+      const hitboxCone = Math.max(0.28, hitboxHalfAngle + 0.12);
+      if (this.aimErrorYaw > hitboxCone + 0.12 || this.aimErrorPitch > 0.45) {
         return;
       }
+    }
 
-      if (slipActive || offYaw || offPitch) {
-        this.lastAttackAt = ctx.now;
-        this.missedSwings += 1;
-        this.aimSlipUntil = 0;
-        this.consecutiveHitsLanded = 0;
-        this.bot.swingArm?.('right', true);
+    const isCritStrike = !ctx.useFallingSprintHit && !ctx.botOnGround && ctx.isFallingForCrit;
+    const isShieldDisableSwap =
+      ctx.targetShielding && !ctx.shieldDisabled && this.hasTechnique('attributeSwap') && this.findAttributeSwapSlot(ctx) !== -1;
+
+    // Strict Invariant 1 (Critical Hit): Sprint MUST have stopped >= 45ms ago (on an earlier tick)
+    // and fallingTicks >= 3 / fallDistanceEst >= 0.30 so server registers 1.5x crit!
+    if (isCritStrike) {
+      if (
+        this.isSprinting ||
+        this.bot.controlState?.sprint ||
+        ctx.now - this.sprintStoppedAt < 45
+      ) {
+        this.setSprintState(false);
+        return;
+      }
+    } else if (!isShieldDisableSwap) {
+      // Strict Invariant 2 (Sprint Hit): Every non-crit attack MUST have forward + sprint active >= 45ms!
+      if (!ctx.botOnGround && !ctx.useFallingSprintHit) {
+        return;
+      }
+      if (
+        !this.isSprinting ||
+        !this.bot.controlState?.sprint ||
+        !this.bot.controlState?.forward ||
+        this.bot.controlState?.back ||
+        ctx.now - this.sprintStartedAt < 45
+      ) {
+        this.bot.setControlState('back', false);
+        this.bot.setControlState('forward', true);
+        this.setSprintState(true);
         return;
       }
     }
 
     this.isAttacking = true;
-    this.lastAttackAt = ctx.now;
+    const originalQuickBarSlot = typeof this.bot.quickBarSlot === 'number' ? this.bot.quickBarSlot : -1;
+    let swappedSlot = -1;
+
     try {
       if (
         this.hasTechnique('offhandShield') &&
@@ -1002,22 +1367,49 @@ class Combat {
         this.bot.deactivateItem();
       }
 
-      const isSword = (this.bot.heldItem?.name || '').includes('sword');
-      const isCritStrike = !ctx.botOnGround && ctx.isFallingForCrit;
-
       if (isCritStrike) {
-        // Minecraft 1.9+/1.21 cancels crits if isSprinting is true — release sprint cleanly!
         this.setSprintState(false);
-      } else if (this.hasTechnique('noSweepHits') && isSword && ctx.botOnGround && !ctx.useSprintSweep) {
-        // Note 7: Zero accidental sweep hits — ensure full sprint KB on grounded sword hits
+      } else if (!isShieldDisableSwap) {
         this.bot.setControlState('back', false);
         this.bot.setControlState('forward', true);
         this.setSprintState(true);
       }
 
+      // Same-tick quick-swap ONLY for instant shield breaking with a hotbar Axe
+      // (mainhand damage attacks never slot-swap so SetCarriedItemPacket never resets server cooldown!)
+      let didShieldBreakSwap = false;
+      if (this.hasTechnique('attributeSwap')) {
+        swappedSlot = this.findAttributeSwapSlot(ctx);
+        if (swappedSlot !== -1 && originalQuickBarSlot !== -1) {
+          didShieldBreakSwap = true;
+          this.bot.setQuickBarSlot(swappedSlot);
+        } else {
+          swappedSlot = -1;
+        }
+      }
+
+      this.lastAttackAt = Date.now();
       const wasCritHit = isCritStrike;
 
-      await this.bot.attack(ctx.targetEntity);
+      let attackRes;
+      try {
+        attackRes = this.bot.attack(ctx.targetEntity);
+      } finally {
+        if (swappedSlot !== -1 && originalQuickBarSlot !== -1) {
+          this.bot.setQuickBarSlot(originalQuickBarSlot);
+          this.lastSwapResetAt = Date.now();
+          swappedSlot = -1;
+        }
+      }
+      if (attackRes && typeof attackRes.then === 'function') {
+        await attackRes;
+      }
+
+      if (didShieldBreakSwap) {
+        this.ai.markTargetShieldDisabled(5000);
+        this.lastSwapResetAt = Date.now();
+      }
+
       this.landedSwings += 1;
       this.lastHitLandedOnTarget = Date.now();
       this.consecutiveHitsLanded += 1;
@@ -1026,23 +1418,29 @@ class Combat {
       this.recentTradeBalance = Math.min(5, this.recentTradeBalance + 1);
       this.pCritAvailable = false;
       this.reverseDeflectWindow = false;
-      this.waitForEnemyCritUntil = 0;
       this.prussoHitSelectUntil = 0;
+      this.sHoldDeflectUntil = 0;
+      this.turnbackUntil = 0;
+      this.offBeatCritUntil = 0;
+      this.risingKBHoldUntil = 0;
+      this.ai.recordTradeOutcome(true, ctx.actionTag, wasCritHit);
 
       if (wasCritHit) {
         this.critsSinceSprintHit += 1;
+        this.dCritChainCount += 1;
         this.sprintHitsSinceCrit = 0;
         this.lastCritAt = this.lastHitLandedOnTarget;
       } else {
         this.sprintHitsSinceCrit += 1;
         this.critsSinceSprintHit = 0;
+        this.dCritChainCount = 0;
       }
 
       if (this.bot.targetSystem) {
         this.bot.targetSystem.recordHitDealt(this.targetUsername, wasCritHit ? 9 : 6);
       }
 
-      if (wasCritHit && this.hasTechnique('doubleCrit') && this.critsSinceSprintHit < 3) {
+      if (wasCritHit && this.hasTechnique('doubleCrit') && (ctx.useAgroCritSpam || this.dCritChainCount < 3)) {
         this.doubleCritReady = true;
         this.doubleCritUntil = Date.now() + 950;
       } else {
@@ -1057,12 +1455,24 @@ class Combat {
         this.schedulePostHitTap(ctx);
       }
 
-      if (this.hasTechnique('offhandShield') && ctx.hasOffHandShield && !ctx.aggressiveRush && !ctx.crowd?.isOutnumbered) {
+      if (
+        this.hasTechnique('offhandShield') &&
+        ctx.hasOffHandShield &&
+        !ctx.winningTrade &&
+        this.consecutiveHitsTaken >= 2 &&
+        ctx.targetFalling &&
+        !ctx.useAgroCritSpam &&
+        !ctx.useCritChase &&
+        !ctx.crowd?.isOutnumbered
+      ) {
         this.bot.activateItem(true);
       }
     } catch (err) {
       console.error(`[${this.bot.username}] Attack error:`, err?.message || err);
     } finally {
+      if (swappedSlot !== -1 && originalQuickBarSlot !== -1) {
+        this.bot.setQuickBarSlot(originalQuickBarSlot);
+      }
       this.isAttacking = false;
     }
   }
@@ -1072,6 +1482,11 @@ class Combat {
     if (ctx.isBusy || !ctx.targetEntity || ctx.distance > 3.4) return;
     if (!ctx.targetShielding || ctx.shieldDisabled || this.bot.isUsingHeldItem) return;
 
+    // If an axe is already in the hotbar, attributeSwap breaks the shield same-tick in tryAttack!
+    if (this.hasTechnique('attributeSwap') && this.findAttributeSwapSlot(ctx) !== -1) {
+      return;
+    }
+
     const axe =
       this.bot.utils?.getBestAxe?.() ||
       this.bot.inventory.items().find((item) => item.name.includes('axe') && !item.name.includes('pickaxe'));
@@ -1080,16 +1495,19 @@ class Combat {
     this.isBreakingShield = true;
     try {
       await this.bot.equip(axe, 'hand');
+      this.lastSwapResetAt = Date.now();
       if (this.inCombat && this.target && this.bot.entity.position.distanceTo(this.target.position) <= 3.3) {
         await this.bot.lookAt(this.target.position.offset(0, 1.35, 0), true);
         await this.bot.waitForTicks(2);
-        await this.bot.attack(this.target, true);
+        this.bot.attack(this.target);
+        this.lastAttackAt = Date.now();
         this.ai.markTargetShieldDisabled(5000);
       }
 
       if (!this.bot.isEating) {
         await this.bot.waitForTicks(1);
         await this.bot.utils?.equipWeapon(true);
+        this.lastSwapResetAt = Date.now();
       }
     } catch (err) {
       console.error(`[${this.bot.username}] Shield break error:`, err?.message || err);
@@ -1125,3 +1543,4 @@ function loadCombatPlugin(bot) {
 
 module.exports = loadCombatPlugin;
 module.exports.Combat = Combat;
+module.exports.WEAPON_TABLE = WEAPON_TABLE;

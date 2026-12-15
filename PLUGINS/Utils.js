@@ -4,6 +4,7 @@ const WEAPON_TIER_ORDER = [
   'netherite',
   'diamond',
   'iron',
+  'copper',
   'stone',
   'golden',
   'wooden',
