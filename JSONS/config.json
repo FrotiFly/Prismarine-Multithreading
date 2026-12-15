@@ -1,12 +1,13 @@
 {
     "server": {
-      "host": "us1.node.minecraft.sneakyhub.com",
-      "port": "25607"
+      "host": "91.98.147.128",
+      "port": "25747"
     },
     "bots": {
       "Username": "RN",
       "NumberOfBotsToSpawn": 5,
-      "Version": "1.18.2"
+      "Version": "1.21.11",
+      "FFA": false
     },
     "Optimizations": {
         "RenderDistance" : 10,

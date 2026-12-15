@@ -1,190 +1,271 @@
-// Main class
-const sleep = async (ms = 2000) => {
-  return new Promise((r) => setTimeout(r, ms));
-};
+const sleep = (ms = 2000) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const WEAPON_TIER_ORDER = [
+  'netherite',
+  'diamond',
+  'iron',
+  'stone',
+  'golden',
+  'wooden',
+];
+
+function getWeaponScore(itemName, preferSword = true) {
+  if (!itemName) return -1;
+  const isSword = itemName.includes('sword');
+  const isAxe = itemName.includes('axe') && !itemName.includes('pickaxe');
+  const isMace = itemName === 'mace';
+  if (!isSword && !isAxe && !isMace) return -1;
+
+  if (isMace) return 90;
+  const tierIdx = WEAPON_TIER_ORDER.findIndex((tier) => itemName.includes(tier));
+  const tierScore = tierIdx === -1 ? 0 : (WEAPON_TIER_ORDER.length - tierIdx) * 10;
+  const typeBonus = preferSword ? (isSword ? 100 : 10) : (isAxe ? 100 : 10);
+  return typeBonus + tierScore;
+}
 
 class Utils {
-    // Take the bot as a parameter
-    constructor(bot) {
-      /** 
-      * @type {mineflayer.Bot}
-      */
-      this.bot = bot;
+  /**
+   * @param {import('mineflayer').Bot} bot
+   */
+  constructor(bot) {
+    this.bot = bot;
+    this.isEating = false;
+    this.isPotting = false;
+    this.bot.isEating = false;
+  }
 
+  setEatingState(eating) {
+    this.isEating = eating;
+    this.bot.isEating = eating;
+  }
 
-      this.isEating = false;
-      this.isPotting = false; 
-}
+  getBestWeapon(preferSword = true) {
+    const items = this.bot.inventory.items();
+    let best = null;
+    let bestScore = -1;
 
-
-async equipWeapon() {
-    if (this.bot.isUsingHeldItem) return;
-    if (this.bot.heldItem && (this.bot.heldItem.name.includes("sword") || this.bot.heldItem.name.includes("axe"))) {
-      if (this.bot.heldItem.name.includes("axe")) {
-        const sword = this.bot.inventory.items().find((item) => item.name.includes("sword"));
-        if (sword) {
-          this.bot.equip(sword)
-        }
+    for (const item of items) {
+      const score = getWeaponScore(item.name, preferSword);
+      if (score > bestScore) {
+        bestScore = score;
+        best = item;
       }
     }
-    const weapon = this.bot.inventory.items().find((item) => item.name.includes("sword") || item.name.includes("axe"));
-    if (!weapon) {
+    return best;
+  }
+
+  getBestSword() {
+    const items = this.bot.inventory.items();
+    let best = null;
+    let bestScore = -1;
+
+    for (const item of items) {
+      if (!item.name.includes('sword')) continue;
+      const score = getWeaponScore(item.name, true);
+      if (score > bestScore) {
+        bestScore = score;
+        best = item;
+      }
+    }
+    return best;
+  }
+
+  getBestAxe() {
+    const items = this.bot.inventory.items();
+    let best = null;
+    let bestScore = -1;
+
+    for (const item of items) {
+      if (!item.name.includes('axe') || item.name.includes('pickaxe')) continue;
+      const score = getWeaponScore(item.name, false);
+      if (score > bestScore) {
+        bestScore = score;
+        best = item;
+      }
+    }
+    return best;
+  }
+
+  hasHealingPot() {
+    return Boolean(this.findPotion('healing'));
+  }
+
+  hasGap() {
+    return Boolean(
+      this.bot.inventory
+        .items()
+        .find((item) => item.name === 'golden_apple' || item.name === 'enchanted_golden_apple')
+    );
+  }
+
+  hasTotem() {
+    const offHand = this.bot.inventory.slots[45];
+    if (offHand?.name?.includes('totem')) return true;
+    return Boolean(this.bot.inventory.items().find((item) => item.name.includes('totem')));
+  }
+
+  hasShield() {
+    const offHand = this.bot.inventory.slots[45];
+    if (offHand?.name === 'shield') return true;
+    return Boolean(this.bot.inventory.items().find((item) => item.name === 'shield'));
+  }
+
+  getKitProfile() {
+    const sword = this.getBestSword();
+    const axe = this.getBestAxe();
+    const hasTotem = this.hasTotem();
+    const hasShield = this.hasShield();
+    const hasPots = this.hasHealingPot();
+    const hasGaps = this.hasGap();
+
+    return {
+      primaryType: sword ? 'sword' : axe ? 'axe' : 'unarmed',
+      hasSword: Boolean(sword),
+      hasAxe: Boolean(axe),
+      hasTotem,
+      hasShield,
+      hasPots,
+      hasGaps,
+      sword,
+      axe,
+    };
+  }
+
+  async equipWeapon(preferSword = true) {
+    if (this.bot.isUsingHeldItem) return;
+
+    const best = this.getBestWeapon(preferSword);
+    if (!best) return;
+
+    if (this.bot.heldItem?.name === best.name && this.bot.heldItem?.slot === best.slot) {
       return;
     }
-    this.bot.equip(weapon, "hand");
-}
+
+    await this.bot.equip(best, 'hand');
+  }
 
   async equipTotem() {
-    // Checks if there is a shield in the off-hand slot, if not, it tries to equip a shield
     const offHandItem = this.bot.inventory.slots[45];
-    if (offHandItem && offHandItem.name === "totem") return;
-    const totem = this.bot.inventory.items().find((item) => item.name.includes("totem"));
-    if (!totem) return;
-    this.bot.equip(totem, "off-hand");
+    if (offHandItem?.name?.includes('totem')) return;
+
+    const totem = this.bot.inventory.items().find((item) => item.name.includes('totem'));
+    if (totem) {
+      await this.bot.equip(totem, 'off-hand');
+    }
   }
 
   async equipShield() {
-    // Checks if there is a shield in the off-hand slot, if not, it tries to equip a shield
     const offHandItem = this.bot.inventory.slots[45];
-    if (offHandItem && offHandItem.name === "shield") return;
-    const shield = this.bot.inventory.items().find((item) => item.name.includes("shield"));
-    if (!shield) return;
-    this.bot.equip(shield, "off-hand");
+    if (offHandItem?.name === 'shield') return;
+
+    const shield = this.bot.inventory.items().find((item) => item.name === 'shield');
+    if (shield) {
+      await this.bot.equip(shield, 'off-hand');
+    }
   }
-
-
 
   async eatGap() {
-    if (this.bot.isUsingHeldItem) return;
-    const gaps = this.bot.inventory
+    if (this.bot.isUsingHeldItem || this.isEating) return;
+
+    const gap = this.bot.inventory
       .items()
-      .find(
-        (i) => i.name === "golden_apple" || i.name === "enchanted_golden_apple"
-      );
-    if (!gaps) return;
-    const totem = this.bot.inventory.items().find((item) => item.name.includes("totem_of_undying"));
+      .find((item) => item.name === 'enchanted_golden_apple' || item.name === 'golden_apple') ||
+      this.bot.inventory.items().find((item) => item.name === 'golden_apple');
+
+    if (!gap) return;
+
+    this.setEatingState(true);
     try {
-      if (this.bot.isEating) return;
-
-      this.bot.isEating = true;
-      console.log(this.bot.utils.isEating)
-      await this.bot.equip(gaps, "hand");
+      await this.bot.equip(gap, 'hand');
       this.bot.activateItem(false);
-      await sleep(1600)
-      this.bot.deactivateItem()
-
-      this.bot.isEating = false;
-     
-
-      this.equipWeapon()
-
-    } catch (error) {
-      console.log(error)
-      console.log("shit bro failed to eat...")
-      this.bot.isEating = false;
+      await sleep(1600);
+      this.bot.deactivateItem();
+    } catch (err) {
+      console.error(`[${this.bot.username}] Failed to eat golden apple:`, err?.message || err);
+    } finally {
+      this.setEatingState(false);
     }
+
+    await this.equipWeapon(true);
   }
 
-  async throwHealingPot() {
-    if (this.isPotting) return;
-    this.isPotting = true;
-    const inv = this.bot.inventory.items();
-    const healingPotion = inv.find((item) => {
-      return item.nbt?.value?.Potion?.value.includes("healing");
-    });
+  async throwPot(pot, delayMs = 70) {
+    if (!pot || !this.bot.entity?.position) return;
 
+    const downPos = this.bot.entity.position.offset(0, -1, 0);
+    await this.bot.lookAt(downPos, true);
+
+    await sleep(delayMs);
+    await this.bot.equip(pot, 'hand');
+    await sleep(40);
+    this.bot.activateItem();
+    this.bot.deactivateItem();
+  }
+
+  findPotion(keyword) {
+    return this.bot.inventory.items().find((item) => {
+      const potionVal = item.nbt?.value?.Potion?.value;
+      return typeof potionVal === 'string' && potionVal.includes(keyword);
+    });
+  }
+
+  async throwHealingPot(options = {}) {
+    const { silent = false } = options;
+    if (this.isPotting || this.isEating) return false;
+
+    const healingPotion = this.findPotion('healing');
     if (!healingPotion) {
-      this.bot.chat("no healing potions returning..");
-      return;
+      if (!silent) {
+        this.bot.chat('no healing potions returning..');
+      }
+      return false;
     }
 
-      const throwPot = async (pot) => {
-      return new Promise(async (res, rej) => {
-        try {
-          await this.bot.smoothLook.lookAt(
-            this.bot.entity.position.offset(0, -1, 0),
-            50,
-            true
-          );
-          await sleep(100);
-          await this.bot.equip(pot, "hand");
-          await sleep(50)
-          this.bot.activateItem();
-          res();
-        } catch (err) {
-          console.log(err)
-        }
-      });
-    };
-
-    await throwPot(healingPotion);
-   
-    this.isPotting = false;
-
+    this.isPotting = true;
+    try {
+      await this.throwPot(healingPotion, 70);
+      await this.equipWeapon(true);
+      return true;
+    } catch (err) {
+      console.error(`[${this.bot.username}] Failed to throw healing potion:`, err?.message || err);
+      return false;
+    } finally {
+      this.isPotting = false;
+    }
   }
 
   async readyUp() {
-    console.log("getting called here");
-    const inv = this.bot.inventory.items();
-    
-    const fireResistancePotion = inv.find((item) => {
-        return item.nbt?.value?.Potion?.value.includes("fire");
-    });
-    
-    const swiftnessPotion = inv.find((item) => {
-        return item.nbt?.value?.Potion?.value.includes("swiftness");
-    });
-    
-    const strengthPotion = inv.find((item) => {
-        return item.nbt?.value?.Potion?.value.includes("strength");
-    });
+    const potions = [
+      this.findPotion('fire'),
+      this.findPotion('swiftness'),
+      this.findPotion('strength'),
+    ].filter(Boolean);
 
-
-    if (!fireResistancePotion && !swiftnessPotion && !strengthPotion) {
-        this.bot.chat("No potions found.");
-        return;
+    if (potions.length === 0) {
+      this.bot.chat('No potions found.');
+      return;
     }
 
-    const throwPot = async (pot) => {
-        return new Promise(async (res, rej) => {
-            try {
-                await this.bot.smoothLook.lookAt(
-                    this.bot.entity.position.offset(0, -1, 0),
-                    50,
-                    true
-                );
-                await sleep(90);
-                if (!pot) {
-                    console.log("No potion provided to throwPot");
-                    res();
-                    return;
-                }
-                await this.bot.equip(pot, "hand");
-                this.bot.activateItem();
-                this.bot.deactivateItem();
-                res();
-            } catch (err) {
-                console.log(err);
-                rej(err);
-            }
-        });
-    };
-
-    await throwPot(fireResistancePotion);
-    await throwPot(swiftnessPotion);
-    await throwPot(strengthPotion);
-}
-
+    this.isPotting = true;
+    try {
+      for (const pot of potions) {
+        await this.throwPot(pot, 85);
+      }
+      await this.equipWeapon(true);
+    } catch (err) {
+      console.error(`[${this.bot.username}] Failed during readyUp:`, err?.message || err);
+    } finally {
+      this.isPotting = false;
+    }
+  }
 
   generateRandom(maxLimit = 100) {
-    let rand = Math.random() * maxLimit;
-    rand = Math.floor(rand); // 99.
-    return rand;
+    return Math.floor(Math.random() * maxLimit);
   }
 }
 
 function loadUtils(bot) {
-    bot.utils = new Utils(bot);
+  bot.utils = new Utils(bot);
 }
 
 module.exports = loadUtils;

@@ -1,4 +1,13 @@
 {
+  "name": "prismarine-multithreading",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "dev": "node index.js",
+    "start": "node index.js",
+    "build": "node --check index.js && node --check botWorker.js && node --check JS/TargetSystem.js && node --check JS/Combat.js && node --check JS/CombatAI.js && node --check PLUGINS/CommonSense.js && node --check PLUGINS/Utils.js",
+    "lint": "node --check index.js && node --check botWorker.js && node --check JS/TargetSystem.js && node --check JS/Combat.js && node --check JS/CombatAI.js && node --check PLUGINS/CommonSense.js && node --check PLUGINS/Utils.js"
+  },
   "dependencies": {
     "@nxg-org/mineflayer-common-sense": "^1.3.0",
     "@nxg-org/mineflayer-custom-pvp": "^1.7.2",

@@ -1,266 +1,295 @@
-const custompvp = require("@nxg-org/mineflayer-custom-pvp")
-const pathfinder = require("mineflayer-pathfinder")
-const armorManager = require("mineflayer-armor-manager");
 const mineflayer = require('mineflayer');
-const movement = require("mineflayer-movement")
-const { Vec3 } = require("vec3")
-const { loader } = require("@nxg-org/mineflayer-smooth-look");
-const {default : commonSense} = require("@nxg-org/mineflayer-common-sense");
+const armorManager = require('mineflayer-armor-manager');
+const { isMainThread, parentPort, workerData } = require('worker_threads');
+const { Vec3 } = require('vec3');
 
+const targetSystem = require('./JS/TargetSystem.js');
+const combat = require('./JS/Combat.js');
+const commonsense = require('./PLUGINS/CommonSense.js');
+const utils = require('./PLUGINS/Utils.js');
 
-const commonsense = require("./PLUGINS/CommonSense.js")
-const aim = require("./JS/aim.js");
-const attacker = require("./JS/attackingLogic.js");
-const Movement = require("./JS/movement.js");
-const utils = require('./PLUGINS/Utils.js')
+/**
+ * Fix Mineflayer 4.x dividing lpVec3 entity_velocity by 8000 on MC 1.21.9+ (1.21.11),
+ * which otherwise shrinks server knockback & entity velocity to 1/8000th.
+ */
+function patchModernKnockbackVelocity(version) {
+  try {
+    const mcData = require('minecraft-data')(version);
+    const velSchema = JSON.stringify(mcData?.protocol?.play?.toClient?.types?.packet_entity_velocity || '');
+    if (velSchema.includes('lpVec3')) {
+      const conv = require('mineflayer/lib/conversions');
+      conv.fromNotchVelocity = (vel) => new Vec3(vel.x, vel.y, vel.z);
+    }
+  } catch (err) {
+    console.warn('Could not inspect velocity protocol schema:', err?.message || err);
+  }
+}
 
-//Inbuilt PLugins
-
-const print = console.log;
+function postStatus(type, payload = {}) {
+  if (parentPort) {
+    parentPort.postMessage({ type, ...payload });
+  }
+}
 
 process.on('uncaughtException', (err) => {
-  console.error('Unhandled error:', err.stack || err.toString());
+  const message = err instanceof Error ? err.stack || err.message : String(err);
+  console.error('Unhandled worker error:', message);
+  postStatus('error', { error: err?.message || String(err) });
   process.exit(1);
 });
 
+process.on('unhandledRejection', (err) => {
+  const message = err instanceof Error ? err.message : String(err);
+  console.error('Unhandled worker rejection:', message);
+  postStatus('error', { error: message });
+});
 
-const { Worker, isMainThread, parentPort, workerData } = require('worker_threads');
-const { stat } = require("fs");
-const { brotliCompress } = require("zlib");
+async function startFfaMode(bot) {
+  await bot.utils.equipShield();
+  await bot.utils.readyUp();
+  await bot.utils.eatGap();
+  await bot.utils.equipWeapon(true);
 
+  const picked = bot.targetSystem.setFfaMode(true);
+  bot.combat.startAttacking();
+  if (picked) {
+    bot.combat.targetUsername = picked;
+    bot.combat.target = bot.players[picked]?.entity || null;
+  }
+}
 
 function initBot() {
-  // ahhh here we go.
-  const { username, host, port, version } = workerData;
+  const { username, host, port, version, ffa } = workerData;
+  patchModernKnockbackVelocity(version);
+
   const bot = mineflayer.createBot({
     host,
-    port,
+    port: Number(port),
     username,
     version,
   });
 
-
-
   bot.loadPlugin(armorManager);
-  bot.loadPlugin(loader);
-  bot.loadPlugin(commonsense)
-  bot.loadPlugin(aim)
-  bot.loadPlugin(Movement);
-  bot.loadPlugin(attacker)
-  bot.loadPlugin(utils)
- 
+  bot.loadPlugin(commonsense);
+  bot.loadPlugin(utils);
+  bot.loadPlugin(targetSystem);
+  bot.loadPlugin(combat);
 
-  let follow;
-  let variableToEat;
+  postStatus('botReady', { username });
 
-  bot.once("spawn", () => {
-  
-    bot.on("death", () => {
-      bot.chat("darn")
-      bot.attackHandler.inCombat = false;
-      bot.attackHandler.stop() 
-      follow = !follow;
-    })
+  bot.once('spawn', () => {
+    postStatus('spawn', { username });
 
-    bot._client.on('entity_metadata',(packet) => {
-      if (bot.isEating) return;
-      shieldListener(packet)
-    });
-    
-
-    // this is good!
- 
-
-  // also good :)
-  bot.on("entityDead", (e) => {
-    if (bot.attackHandler.target_G) {
-      if (e.id == bot.attackHandler.target_G.id) {
-        bot.chat("HAHHAH gg")
-        bot.attackHandler.inCombat = false;
-        bot.attackHandler.stop()
-        follow = !follow;
-      }
+    if (ffa) {
+      setTimeout(() => {
+        if (!bot.combat.inCombat) {
+          startFfaMode(bot).catch(() => {});
+        }
+      }, 1500);
     }
-  })
 
-    bot.on("physicsTick", async () => { 
-     if (follow) {
-      bot.movement.start()
-     }
-     bot.commonsense.start()
+    bot.on('death', () => {
+      bot.chat('darn');
+      bot.combat.stop();
+    });
 
-     if (bot.inCombat) { variableToEat = 25 } else { variableToEat = 30 }
-      if ((bot.health + bot.food + bot.foodSaturation) < variableToEat) {
-        if (!bot.isEating) {
-          bot.utils.eatGap()
+    bot.on('entityHurt', (entity) => {
+      bot.targetSystem.onEntityHurt(entity);
+      bot.combat.onEntityHurt(entity);
+    });
+
+    bot.on('entitySwingArm', (entity) => {
+      bot.targetSystem.onEntitySwing(entity);
+      bot.combat.onEntitySwing(entity);
+    });
+
+    bot.on('entityDead', (entity) => {
+      const remaining = bot.targetSystem.removeTargetByEntity(entity);
+      if (!bot.combat.inCombat) return;
+
+      if (bot.targetSystem.ffaMode) {
+        bot.targetSystem.pickRandomFfaTarget();
+        return;
+      }
+
+      if (remaining === 0) {
+        bot.chat('HAHHAH gg');
+        bot.combat.stop();
+      } else {
+        bot.chat('1 down');
+      }
+    });
+
+    bot.on('playerLeft', (player) => {
+      const remaining = bot.targetSystem.removeTarget(player.username);
+      if (!bot.combat.inCombat) return;
+
+      if (bot.targetSystem.ffaMode) {
+        bot.targetSystem.pickRandomFfaTarget();
+        return;
+      }
+
+      if (remaining === 0) {
+        bot.combat.stop();
+      }
+    });
+
+    bot.on('physicsTick', () => {
+      bot.commonsense.start();
+      bot.combat.tick();
+
+      if (!bot.combat.inCombat && !bot.isEating && !bot.utils.isPotting) {
+        const totalVitality = bot.health + bot.food + bot.foodSaturation;
+        if (totalVitality < 30) {
+          bot.utils.eatGap();
         }
       }
-    })
-  })
+    });
+  });
 
-  // there should be a bot.on('health'), but I'm not sure
-  // this is alright
-  // I'm 95% sure this is fine to be outside of bot.once('spawn'), but it could not be.
-  // if this errors, just move it back in :thumbsup:
-  
+  bot.on('chat', async (sender, message) => {
+    if (sender === bot.username) return;
 
-  
-
-  bot.on("chat", async (username, message) => {
-    if (username === bot.username) return;
-
-    const split = message.split(" ");
+    const split = message.trim().split(/\s+/);
     if (split.length < 2) return;
-    const [target, cmd, player,...args] = split;
 
-    // if "ALL" OR bot's username, allow. Otherwise return early.
+    const [target, rawCmd, ...args] = split;
     if (target !== bot.username && target !== 'ALL') return;
 
+    const cmd = rawCmd.toLowerCase();
+    const player = args[0];
+
     switch (cmd) {
-      case "Follow":
-      case "follow": {
-        follow = true;
+      case 'follow': {
+        bot.combat.following = true;
         break;
       }
 
-      case "equip":
-      case "Equip": {
+      case 'equip': {
         bot.armorManager.equipAll();
         break;
       }
 
-      case "execute":
-      case "Execute": {
-        bot.chat("/clear")
-        bot.chat(`/playerkits:kit claim ${player}`)
+      case 'execute': {
+        if (!player) break;
+        bot.chat('/clear');
+        bot.chat(`/playerkits:kit claim ${player}`);
         break;
       }
 
-      case "stop":
-      case "Stop": {
-       bot.attackHandler.stop()
-       follow = !follow;
+      case 'stop': {
+        bot.combat.stop();
         break;
       }
 
-        case "rtp":
-        case "rtp": {
-          bot.chat("/rtp")
-          break;
-        }
+      case 'rtp': {
+        bot.chat('/rtp');
+        break;
+      }
 
-      case "test":
-      case "Test": {
+      case 'test': {
         bot.utils.eatGap();
         break;
       }
 
-      case "attack":
-      case "Attack": {
-        // if you dont specify a target it will attack the user that ran the command
-        if (!bot.attackHandler.inCombat) {
-          const target = player || username;
-          if (target === bot.username) return;
-          const check = bot.players[target]?.entity
-          if (!check) return bot.chat("i aint gonna attack no ghost bruv");
-        
-          await bot.utils.equipShield()
-          await bot.utils.readyUp()
-          await bot.utils.eatGap()
-          bot.utils.equipWeapon()
-          
-          follow = !follow;
+      case 'ffa': {
+        if (args[0]?.toLowerCase() === 'stop' || args[0]?.toLowerCase() === 'off') {
+          bot.combat.stop();
+          break;
+        }
+        await startFfaMode(bot);
+        break;
+      }
 
-          bot.attackHandler.setTarget(target);
-          bot.attackHandler.startAttacking()
-         
+      case 'addtarget': {
+        for (const name of args) {
+          if (bot.players[name]?.entity) {
+            bot.targetSystem.addTarget(name);
+          }
+        }
+        break;
+      }
+
+      case 'removetarget': {
+        for (const name of args) {
+          const remaining = bot.targetSystem.removeTarget(name);
+          if (remaining === 0 && bot.combat.inCombat && !bot.targetSystem.ffaMode) {
+            bot.combat.stop();
+          }
+        }
+        break;
+      }
+
+      case 'ally': {
+        for (const name of args) {
+          bot.targetSystem.addAlly(name);
+        }
+        break;
+      }
+
+      case 'unally': {
+        for (const name of args) {
+          bot.targetSystem.removeAlly(name);
+        }
+        break;
+      }
+
+      case 'attack': {
+        const requestedTargets = args.length > 0 ? args : [sender];
+        const validTargets = requestedTargets.filter(
+          (name) => name !== bot.username && Boolean(bot.players[name]?.entity)
+        );
+
+        if (validTargets.length === 0) {
+          bot.chat('i aint gonna attack no ghost bruv');
+          break;
+        }
+
+        if (!bot.combat.inCombat) {
+          await bot.utils.equipShield();
+          await bot.utils.readyUp();
+          await bot.utils.eatGap();
+          await bot.utils.equipWeapon(true);
+
+          bot.combat.setTarget(validTargets);
+          bot.combat.startAttacking();
+        } else {
+          for (const name of validTargets) {
+            bot.targetSystem.addTarget(name);
+          }
         }
         break;
       }
 
       default:
-        bot.chat(`I do not know the command "${cmd}"`)
+        bot.chat(`I do not know the command "${rawCmd}"`);
     }
-  })
-
-  // :thumbsup:
-  bot.on("playerCollect", (username) => {
-    if (username === bot.username) return;
-    bot.armorManager.equipAll();
   });
 
-  //Thanks to Genrel for this code#7675 for this code!
-  const shieldListener = async (packet) => {
-    if (!bot.attackHandler.inCombat) return;
-    if (bot.commonsense.isDoingTask) return;
-    if (bot.isEating) return;
-    // Define Variable here
-    var inv = bot.inventory;
-    const axe = inv.items().find((item) => item.name.includes("axe"));
-    const weapon = inv.items().find((item) => item.name.includes("sword"));
-    const distance = Math.round(bot.entity.position.distanceTo(bot.attackHandler.target_G.position))
-    if (!distance) return;
-    if (distance <= 3) return;
-    if (!packet.entityId || !packet.metadata || packet.metadata.length === 0) return;
-    if (!packet.metadata[0].key || packet.metadata[0].key !== 8) return;
-    if (!bot.entities[packet.entityId]) return;
-    const entity = bot.entities[packet.entityId];
-    if (entity.type === 'player') {
-        const state = (packet.metadata[0].value === 3);
-        if (entity.type === 'player' && entity.id == bot.attackHandler.target_G.id) {
-          console.log("called")
-          if (bot.attackHandler.target_G.metadata[8] === 3 && bot.attackHandler.target_G.equipment[1]?.name === "shield") {
-            if (bot.isUsingHeldItem) return;
-            while (bot.attackHandler.target_G.metadata[8] === 3 && bot.attackHandler.target_G.equipment[1]?.name === "shield") {
-              if (bot.commonsense.isDoingTask) return;
-            if (bot.heldItem.name?.includes("axe")) {
-              bot.waitForTicks(4)
-              if (distance < 3) {
-                bot.equip(axe, "hand")
-                if (!bot.attackHandler.target_G) return;
-                while (bot.attackHandler.target_G.metadata[8] === 3 && bot.attackHandler.target_G.equipment[1]?.name === "shield") {
-                  await bot.waitForTicks(3)
-                  await bot.attack(bot.attackHandler.target_G, true)
-                 }
-                if (!weapon) {
-                  return;
-                }
-                return;
-              };
-              
-    
-            } 
-    
-            if (!axe) {
-              return;
-            } 
-            bot.equip(axe, "hand")
-            while (bot.attackHandler.target_G.metadata[8] === 3 && bot.attackHandler.target_G.equipment[1]?.name === "shield") {
-             await bot.waitForTicks(5)
-             await bot.attack(bot.attackHandler.target_G, true)
-            }
-            if (distance < 3) return;
-            await bot.waitForTicks(1)
-            if (!weapon) {
-              return;
-            }
-          }
-        }
-      }
+  bot.on('playerCollect', (collector) => {
+    if (collector?.id === bot.entity?.id) {
+      bot.armorManager.equipAll();
     }
-  bot.equip(weapon, "hand")
+  });
+
+  bot.on('kicked', (reason) => {
+    const formatted = typeof reason === 'string' ? reason : JSON.stringify(reason);
+    console.log(`[${username}] Kicked:`, formatted);
+    postStatus('kicked', { reason: formatted });
+  });
+
+  bot.on('end', (reason) => {
+    console.log(`[${username}] Disconnected:`, reason);
+    postStatus('end', { reason: reason || 'connection ended' });
+  });
+
+  bot.on('error', (err) => {
+    const message = err?.message || String(err);
+    console.error(`[${username}] Bot error:`, message);
+    postStatus('error', { error: message });
+  });
 }
-        
 
-
-
-  // Can move out, this will never error.
-  bot.on('kicked', console.log)
-  bot.on('error', console.log)
-}
-
-
-// outside of function call, lol
 if (!isMainThread) {
   initBot();
 }
