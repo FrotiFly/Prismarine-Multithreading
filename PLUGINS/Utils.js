@@ -170,16 +170,29 @@ class Utils {
 
     const gap = this.bot.inventory
       .items()
-      .find((item) => item.name === 'enchanted_golden_apple' || item.name === 'golden_apple') ||
+      .find((item) => item.name === 'enchanted_golden_apple') ||
       this.bot.inventory.items().find((item) => item.name === 'golden_apple');
 
     if (!gap) return;
 
+    const startHp = this.bot.health ?? 20;
+    const startFood = this.bot.food ?? 20;
     this.setEatingState(true);
     try {
       await this.bot.equip(gap, 'hand');
       this.bot.activateItem(false);
-      await sleep(1600);
+      const startedAt = Date.now();
+      while (Date.now() - startedAt < 1700) {
+        await sleep(50);
+        const held = this.bot.heldItem?.name || '';
+        if (!held.includes('golden_apple')) break;
+        if (
+          Date.now() - startedAt >= 1580 &&
+          ((this.bot.health ?? 20) > startHp || (this.bot.food ?? 20) > startFood)
+        ) {
+          break;
+        }
+      }
       this.bot.deactivateItem();
     } catch (err) {
       console.error(`[${this.bot.username}] Failed to eat golden apple:`, err?.message || err);

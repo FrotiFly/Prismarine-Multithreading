@@ -1,4 +1,6 @@
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 const { Worker } = require('worker_threads');
 const config = require('./JSONS/config.json');
 
@@ -6,6 +8,42 @@ const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
 const NUM_BOTS = Math.max(1, Number(config.bots?.NumberOfBotsToSpawn) || 1);
 const SPAWN_DELAY = Math.max(0, Number(config.Optimizations?.SpawnDelay) || 5000);
+
+const LOG_DIR = path.join(__dirname, 'logs');
+const DEBUG_LOG_FILE = path.join(LOG_DIR, 'debug.log');
+const MAX_LOG_BYTES = 1500 * 1024;
+const MAX_MEMORY_LOGS = 600;
+const recentDebugLogs = [];
+
+try {
+  fs.mkdirSync(LOG_DIR, { recursive: true });
+  fs.writeFileSync(
+    DEBUG_LOG_FILE,
+    `=== Session started ${new Date().toISOString()} (${config.server.host}:${config.server.port}) ===\n`,
+    'utf8'
+  );
+} catch (err) {
+  console.warn('Could not initialize debug log file:', err?.message || err);
+}
+
+function appendDebugLog(line) {
+  if (!line) return;
+  const formatted = `${new Date().toISOString()} ${line}`;
+  recentDebugLogs.push(formatted);
+  if (recentDebugLogs.length > MAX_MEMORY_LOGS) {
+    recentDebugLogs.splice(0, recentDebugLogs.length - MAX_MEMORY_LOGS);
+  }
+  try {
+    if (fs.existsSync(DEBUG_LOG_FILE) && fs.statSync(DEBUG_LOG_FILE).size > MAX_LOG_BYTES) {
+      const tail = recentDebugLogs.slice(-300).join('\n') + '\n';
+      fs.writeFileSync(DEBUG_LOG_FILE, tail, 'utf8');
+    } else {
+      fs.appendFileSync(DEBUG_LOG_FILE, formatted + '\n', 'utf8');
+    }
+  } catch (_) {
+    // Non-fatal log write failure
+  }
+}
 
 const bots = [];
 let isShuttingDown = false;
@@ -76,11 +114,16 @@ class MCBot {
         case 'botReady':
           this.setState('ready', 'Worker initialized');
           console.log(`[${this.username}] Worker initialized`);
+          appendDebugLog(`[${this.username}][WORKER] Worker initialized`);
           break;
         case 'spawn':
           this.reconnectAttempts = 0;
           this.setState('spawned', 'Spawned in world');
           console.log(`[${this.username}] Spawned in world`);
+          appendDebugLog(`[${this.username}][WORKER] Spawned in world`);
+          break;
+        case 'debugLog':
+          if (message.entry) appendDebugLog(message.entry);
           break;
         case 'tactics':
           this.strategy = message.strategy || 'adaptive';
@@ -89,15 +132,18 @@ class MCBot {
         case 'kicked':
           this.setState('kicked', `Kicked: ${message.reason}`);
           console.log(`[${this.username}] Kicked: ${message.reason}`);
+          appendDebugLog(`[${this.username}][WORKER] Kicked: ${message.reason}`);
           break;
         case 'end':
           this.setState('disconnected', `Disconnected: ${message.reason}`);
           console.log(`[${this.username}] Disconnected: ${message.reason}`);
+          appendDebugLog(`[${this.username}][WORKER] Disconnected: ${message.reason}`);
           this.reconnect();
           break;
         case 'error':
           this.setState('error', `Error: ${message.error}`);
           console.error(`[${this.username}] Worker encountered an error:`, message.error);
+          appendDebugLog(`[${this.username}][ERROR] ${message.error}`);
           this.reconnect();
           break;
         default:
@@ -172,7 +218,7 @@ class MCBot {
 }
 
 async function spawnBots() {
-  const prefix = config.bots?.Username || 'yn';
+  const prefix = config.bots?.Username || 'jn';
   for (let i = 0; i < NUM_BOTS; i++) {
     if (isShuttingDown) break;
     const username = `${prefix}${i + 1}`;
@@ -289,6 +335,22 @@ const server = http.createServer((req, res) => {
       botsConfig: config.bots,
       optimizations: config.Optimizations,
       bots: bots.map((b) => b.toJSON()),
+    }));
+    return;
+  }
+
+  if (req.url && req.url.startsWith('/api/logs')) {
+    const urlObj = new URL(req.url, 'http://localhost');
+    const botFilter = urlObj.searchParams.get('bot') || '';
+    const limit = Math.max(1, Math.min(600, Number(urlObj.searchParams.get('limit')) || 200));
+    const filtered = botFilter
+      ? recentDebugLogs.filter((line) => line.includes(`[${botFilter}]`))
+      : recentDebugLogs;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      logFile: DEBUG_LOG_FILE,
+      count: Math.min(limit, filtered.length),
+      logs: filtered.slice(-limit),
     }));
     return;
   }

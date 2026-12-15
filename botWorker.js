@@ -76,6 +76,9 @@ function initBot() {
   bot.loadPlugin((loadedBot) => {
     combat(loadedBot);
     loadedBot.combat.setBotIdentity(botIndex);
+    loadedBot.combat.onDebugLog = (entry) => {
+      postStatus('debugLog', { username, entry });
+    };
     loadedBot.combat.setDebugMode(Boolean(debug));
   });
 
