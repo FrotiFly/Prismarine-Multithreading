@@ -59,7 +59,7 @@ async function startFfaMode(bot) {
 }
 
 function initBot() {
-  const { username, host, port, version, ffa, botIndex } = workerData;
+  const { username, host, port, version, ffa, debug, botIndex } = workerData;
   patchModernKnockbackVelocity(version);
 
   const bot = mineflayer.createBot({
@@ -76,6 +76,7 @@ function initBot() {
   bot.loadPlugin((loadedBot) => {
     combat(loadedBot);
     loadedBot.combat.setBotIdentity(botIndex);
+    loadedBot.combat.setDebugMode(Boolean(debug));
   });
 
   postStatus('botReady', { username });
@@ -94,6 +95,7 @@ function initBot() {
     bot.on('death', () => {
       bot.chat('darn');
       const keepFfa = Boolean(bot.targetSystem?.ffaPersistent);
+      bot.combat.debugLog('WORKER', `Bot died (keepFfa=${keepFfa})`);
       bot.combat.stop(keepFfa);
     });
 
@@ -213,7 +215,21 @@ function initBot() {
 
       case 'stop': {
         if (bot.targetSystem) bot.targetSystem.ffaPersistent = false;
+        bot.combat.debugLog('WORKER', `Stop command received from ${sender}`);
         bot.combat.stop(false);
+        break;
+      }
+
+      case 'debug': {
+        const arg = args[0]?.toLowerCase();
+        const nextState =
+          arg === 'on' || arg === 'true' || arg === '1'
+            ? true
+            : arg === 'off' || arg === 'false' || arg === '0'
+              ? false
+              : !bot.combat.debugMode;
+        bot.combat.setDebugMode(nextState);
+        bot.chat(`debug ${nextState ? 'on' : 'off'}`);
         break;
       }
 
@@ -230,10 +246,12 @@ function initBot() {
       case 'ffa': {
         if (args[0]?.toLowerCase() === 'stop' || args[0]?.toLowerCase() === 'off') {
           if (bot.targetSystem) bot.targetSystem.ffaPersistent = false;
+          bot.combat.debugLog('WORKER', 'FFA stopped');
           bot.combat.stop(false);
           break;
         }
         await startFfaMode(bot);
+        bot.combat.debugLog('WORKER', `FFA started (target=${bot.combat.targetUsername || 'scanning'})`);
         break;
       }
 
@@ -289,10 +307,12 @@ function initBot() {
 
           bot.combat.setTarget(validTargets);
           bot.combat.startAttacking();
+          bot.combat.debugLog('WORKER', `Attack started targets=[${validTargets.join(', ')}]`);
         } else {
           for (const name of validTargets) {
             bot.targetSystem.addTarget(name);
           }
+          bot.combat.debugLog('WORKER', `Added targets=[${validTargets.join(', ')}]`);
         }
         break;
       }

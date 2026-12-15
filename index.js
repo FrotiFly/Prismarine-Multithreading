@@ -64,6 +64,7 @@ class MCBot {
         port: this.port,
         version: this.version,
         ffa: Boolean(config.bots?.FFA),
+        debug: Boolean(config.bots?.Debug || process.env.DEBUG === '1' || process.env.DEBUG === 'true'),
       },
     });
     this.worker = worker;

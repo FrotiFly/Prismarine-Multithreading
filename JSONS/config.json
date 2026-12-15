@@ -7,7 +7,8 @@
       "Username": "yn",
       "NumberOfBotsToSpawn": 5,
       "Version": "1.21.11",
-      "FFA": false
+      "FFA": false,
+      "Debug": true
     },
     "Optimizations": {
         "RenderDistance" : 10,
