@@ -4,7 +4,8 @@
       "port": "25707"
     },
     "bots": {
-      "Username": "gnn",
+      "Username": "hnn",
+      "Password": "BotPass1234",
       "NumberOfBotsToSpawn": 5,
       "Version": "1.21.11",
       "FFA": false,

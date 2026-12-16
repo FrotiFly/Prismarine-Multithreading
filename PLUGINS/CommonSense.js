@@ -30,7 +30,13 @@ class Commonsense {
   }
 
   async reequipWeapon() {
-    if (this.bot.isUsingHeldItem) return;
+    const isUsingNow = Boolean(
+      this.bot.utils?.isUsingItem?.() ||
+      this.bot.spectra?.state?.using ||
+      this.bot.usingHeldItem ||
+      this.bot.isUsingHeldItem
+    );
+    if (isUsingNow) return;
     const heldName = this.bot.heldItem?.name;
     if (heldName && (heldName.includes('sword') || heldName.includes('axe'))) return;
 
@@ -44,7 +50,8 @@ class Commonsense {
   }
 
   async escapeCobweb() {
-    if (this.isDoingTask || this.bot.isEating) return;
+    const potBusy = Boolean(this.bot.utils?.isPotting || (this.bot.combat?.healing && this.bot.combat.healing.potPhase !== 'IDLE'));
+    if (this.isDoingTask || this.bot.isEating || potBusy) return;
 
     let blocksAtBotPos = this.getFeetBlocks();
     let cobwebIdx = blocksAtBotPos.findIndex((b) => b?.name?.includes('cobweb'));
@@ -53,7 +60,8 @@ class Commonsense {
     this.isDoingTask = true;
     try {
       while (cobwebIdx !== -1) {
-        if (this.bot.isEating) break;
+        const stillPotting = Boolean(this.bot.utils?.isPotting || (this.bot.combat?.healing && this.bot.combat.healing.potPhase !== 'IDLE'));
+        if (this.bot.isEating || stillPotting) break;
 
         const blockAtBotPos = blocksAtBotPos[cobwebIdx];
         if (!blockAtBotPos) break;

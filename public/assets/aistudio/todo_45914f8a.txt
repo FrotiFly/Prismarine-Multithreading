@@ -1,0 +1,379 @@
+Sprint Resets & Combo Spacing
+wTap — 9.0 / 10: Crisp 88ms (+ ping scaling) reset at 2.42–2.88 edge reach; super consistent once sprint_start_guard is removed.
+pausingWTap — 8.5 / 10: 98ms variation keeps reset timing slightly less robotic when comboToCrit weight drops.
+sTap — 8.5 / 10 (once gated by enemy cooldown): Great at carving back from < 2.4 into the 2.65–2.95 sweet spot. Right now (156ms blindly after hits) it's a 6.5/10 because it eats counter-hits when the opponent is ready to swing.
+goldenRuleKB — 9.5 / 10: Holding grounded sprint-hits up to 165ms while a target is falling right above ground (0.04–0.85 blocks) is genuinely high-tier PvP logic—stops you from slamming people into the floor and breaking your own combo.
+sprintSweep — 8.5 / 10: Keeping W held with a 58ms micro sprint-toggle when they try to S-escape mid-combo prevents them from flying out of reach.
+delayedSprintHit — 8.0 / 10: Good mixup (85–105ms) to desync mirror matches and bait jump-resets once the sprint_start_guard mismatch is fixed.
+threeBlocker — 8.0 / 10 (after fix; 5.5/10 currently): Great idea (surfing 2.95–3.30 neutral / 2.68–3.12 mid-combo to make them whiff), but currently triggers at cd=8% when they're ready to hit you back. Once gated behind !enemyReadyToSwing, it's very strong.
+2. Crits & Aerial Mechanics
+doubleCrit — 9.0 / 10 (fixed) / 7.5 / 10 (currently): Tick-8 fallDistance pre-packet math (fall=0.46) is near-perfect; rating jumps once wait_tick8_crit_fall bails cleanly at r < 2.1 and highPingCritInit stops jumping blindly at 20ms.
+pCrit — 9.0 / 10: Immediate punish crit off hurt/deflect cooldowns—deadly right after a successful Jump Reset.
+uppercut — 8.5 / 10: Jumping to crit a rising opponent while they're on cooldown works well; just needs the low-ping anti-air restraint we discussed.
+hopCrit — 7.5 / 10: That 55ms forward micro-delay before jumping helps close outer 2.35–2.98 gaps cleanly against jump-resetters/retreaters.
+dCritBackStab — 7.0 / 10: Good opportunistic crit when the opponent is already facing away or off-angle (!targetAimingAtMe), but there's no active flank/pass-through orbit behind their hitbox—it's really just doubleCrit with a condition.
+noKBCrit — 7.0 / 10: Mainly acts as a label (nokb_crit) during prussoHitSelect and inJumpResetArc rather than a dedicated zero-KB movement pattern.
+lunge — 7.0 / 10: Sprint-jumping straight chases at > 4.6 blocks (readyForOptimalLunge) helps close distance, though mom=false in your log kept it from firing often.
+sprintCrit — 4.0 / 10 (conceptually): In vanilla 1.9+, you physically can't crit while sprinting, so tryAttack() always strips sprint anyway (dropSprintForCrit). As a separate technique entry it doesn't add anything distinct.
+wReleaseCrit — 0 / 10 (Unused Placeholder): It's in enabledTechniques, but never referenced anywhere in Combat.js or CombatAI.js (your actual sprint-drop for crits is handled directly by dropSprintForCrit).
+doubleJump — 0 / 10 (Broken/Duplicate Placeholder): doubleJumpAt gets set to now + 45 when landing, but is never read anywhere—so doubleJump just behaves identically to lunge (distance > 4.60).
+3. Deflections, Counter-Hits & Sweeps
+jumpReset — 9.5 / 10: Instant grounded forward + sprint + jump on onEntityHurt is one of the strongest things in your whole codebase—especially at low ping.
+deflectStrafe — 8.5 / 10: Immediate grounded counter-hit stun (>= 82% cooldown) when trading inside 3.0 blocks steals momentum constantly.
+sTapDeflect & sHoldDeflect — 7.5 / 10: Good defensive reads vs. incoming falling crits when neutral (<= 2.08 / <= 2.85), though against low-ping players sHoldDeflect can still lose to smart hit-selecting.
+reverseDeflect — 7.5 / 10: Nice check for losing close-range mutual hits (< 420ms) to swap into sidesweep / pickHit.
+hitSelect — 6.5 / 10: Right now it's a fixed 95ms pause after getting hurt (disabled on high ping). To be LT2/HT2-level at low ping, it needs to react dynamically to the opponent's distance + sprint/swing readiness instead of a static timer.
+prussoHitSelect — 7.5 / 10: Waiting for an airborne opponent to fall/swing first before slamming a falling crit works well in air-to-air exchanges once wait_tick8_crit_fall bailouts are fixed.
+pickHit — 8.5 / 10: Intercepting high-momentum approaches at 84.6% (Tick 11) is one of the best ways to stuff aggressive players.
+fallingSprintHit — 8.0 / 10: Smart high-ping/chase tool—instead of waiting for Tick-8 fall while winning a combo on airborne targets, keeping sprint on knocks them further and holds combo control.
+sidesweep / backsweep / followupSweep / punishSweep — 7.0–7.5 / 10 (fixed) / 5.0 / 10 (before strafe fix): Once the inverted enemyAimOffset strafe sign is flipped and aim_aligning at point-blank is patched, these close-range angle cuts work cleanly. Before that fix, sidesweep literally walks across the enemy's crosshair!
+turnback — 5.5 / 10: Turning your yaw 0.35 rad (~20°) off-cooldown while sprinting forward barely alters your hitbox/reach; real turnbacks need a sharper brief pivot (~60–90°) or wider cut to actually dodge a swing or bait an approach.
+crouchDodge — 6.0 / 10: Sneaking 50ms when low HP vs. a falling crit lowers your eye height (1.62 → 1.27), which only occasionally changes spacing/pitch enough to dodge a hit—mostly minor flavor.
+4. Shield / SMP Utility Techniques
+attributeSwap — 9.0 / 10 (once 2-tick shield-confirm is added): Same-tick hotbar Sword → Axe → Sword disable is super fast and clean. Adding the 2-tick shield check stops low-ping players from flick-baiting your cooldown.
+offhandShield — 8.5 / 10 (fixed) / 3.0 / 10 (currently): Currently broken defensively because it only raises inside tryAttack() after you swing. Moving it into updateMovement() makes it genuinely reliable in Axe/DiaSMP/SMP.
+5. Core Unlisted Mechanics (Outside enabledTechniques)
+Tick-11 (84.6%) / Tick-12 (96%) & AABB Reach — 9.5 / 10 (once >= 550ms floor is enforced)
+Flyout Crit → Lunge Uppercut → Quick Combo (FLYOUT_EXIT) — 8.5 / 10 (after fixing the inverted flyoutSide crosshair sign)
+Adaptive Bandit Brain (CombatAI.js) — 8.5 / 10 (fast style classification + rolling winrate shifting; main weakness is still predictable neutral straight-lining > 3.05)
+Spring Aim (updateAim) — 7.5 / 10 (fixed) / 5.5 / 10 (currently): Looks human, but needs point-blank torsoDrift removal and forcedMove reset so it stops causing aim_aligning freezes.
+
+
+First, one huge detail from the log:
+Look at WHIFF_DETECTED (no server hurt within 284ms) (gnn4 at 23:29:51.633Z) and 278ms (gnn5 at 23:29:52.194Z). Since your formula is Math.max(220, targetPing + 130), this session is running around ~148–154ms ping (combinedPing ≈ 300ms, so isHighPing = true).
+Here is what the log proves is happening tick-by-tick—both what's already cracked and the 6 specific bugs caught red-handed that will hurt you most at/against low ping:
+1. What’s Already Cracked in This Log
+Tick-11 (84.6%) & Tick-8 Crit Execution: gnn2 chaining STRAFE DCRIT x1.5 and STRAFE FLYOUT CRIT x1.5 at cd=89%(11t) / 97%(12t) with fall=0.46, sprMs=0 is textbook vanilla crit math.
+Instant Jump Resets (JUMP_RESET=ON): Firing within 1–15ms of HURT (23:29:44.340Z, 23:30:39.764Z, 23:30:11.115Z), preserving momentum into p_crit / lunge_dcrit.
+Clean REBOUND_STAP_COMBO re-entries: When knocked past 3.25, bots cleanly reset spacing on re-entry (3.00 / 2.78 reach -> W-TAP 106ms).
+2. Six Concrete Bugs Caught Red-Handed in the Log
+Bug 1: sprint_start_guard is costing free hits & deaths (20+ times in ~2 mins)
+Look at these sequences:
+23:29:46.721Z [gnn3] holds sprint_start_guard at cd=90% → gets HURT 62ms later (46.783Z).
+23:30:34.715Z [gnn1] vs AshLikesFood: gnn1 hits sprint_start_guard at cd=89%, r=0.94!
+23:30:59.016Z [gnn1] holds pick_hit at cd=100% → swings 52ms late → gets hit (59.077Z) and dies (59.103Z).
+Almost every SPRINT HIT after a guard shows sprMs=48–51 (meaning a full 50ms tick was wasted!).
+Why: shouldSwingNow() wants to swing (84.6%+), but updateMovement() still had sprint off (from a pause/crit mode), and tryAttack() blocks same-tick sprinting (tickCount <= sprintStartedTick && now - sprintStartedAt < 35).
+Fix: In Combat.js, make updateMovement() pre-enable forward=true, sprint=true whenever cooldownProgress >= 0.72 unless shouldCommitAirCrit is actively committing to a crit—and don't block readyForSprintStrike behind !wantsCritMode when groundedFallback / allowTacticalFastSprint is eligible.
+Bug 2: wait_tick8_crit_fall + crit_sprint_stop_guard freezing at cd=100% in close range
+Look at gnn1 vs AshLikesFood at 23:30:34.816Z–35.110Z:
+35.017Z [gnn1] HOLD reason=wait_tick8_crit_fall ... dist=1.30(r=0.87) cd=100%
+35.065Z [gnn1] HURT taken=3 → 35.110Z Bot died!
+And look at gnn2 at 23:30:02.752Z:
+02.752Z [gnn2] HOLD reason=crit_sprint_stop_guard dist=3.08(r=2.65) cd=100% → 58ms later (02.810Z) gnn2 gets hit!
+Why: At r = 0.87 with cd=100%, gnn1 was rising/apex (botVelY > -0.18) and refused to take the grounded/air sprint counter-hit because shouldCommitAirCrit held out for Tick 8 while AshLikesFood was right in its face. On low ping, any player will hit you out of the air before Tick 8 arrives.
+Fix in shouldCommitAirCrit() (Combat.js):
+Bail out of crit-waiting whenever cd >= 0.90 && botVelY > -0.10 && (reach <= 2.35 || (enemyReadyToSwing && reach <= 2.95)), and drop sprint earlier (cd >= 0.56 or botVelY < 0.24) when committed to a timed crit so crit_sprint_stop_guard never triggers at cd=100%.
+Bug 3: aim_aligning freezing cd=100% swings on spawns & overlaps (r=0.00–2.37)
+23:30:27.832Z [gnn1] HOLD reason=aim_aligning dist=2.84(r=2.37) cd=100% → dies 75ms later (27.907Z) without swinging!
+23:30:40.984Z [gnn3] HOLD reason=aim_aligning dist=0.97(r=0.00) cd=97% → hit 45ms later (41.029Z)!
+23:31:14.349Z [gnn3] HOLD reason=aim_aligning dist=1.10(r=0.83) cd=100%.
+Two causes in Combat.js:
+When r < 1.0, eye-to-center angle changes massively in 1 tick (r=0.00 means overlapping hitboxes—your swing hits anyway at almost any yaw!).
+On respawn (forcedMove only ~2–3 blocks from gnn2, so snapDist can be <= 2.5), aimTargetPos and aimYaw still lag behind for 1–2 ticks (trackAlpha = 0.78, maxStepYaw = 0.46–0.82).
+Fix:
+Reset this.aimInitialized = false inside bot.on('forcedMove') (or when distance jumps / player spawns).
+In tryAttack(), bypass aimErrorYaw blocking when reach < 1.15 (overlapping hitboxes) or relax hitboxCone cleanly inside 1.6 blocks (Math.atan2(0.55, Math.max(0.25, reach))).
+Bug 4: gnn2’s streak=26 exposes a fake “nose-to-nose crit vortex” (r = 0.8–1.5)
+Look at gnn2 farming gnn1 on the flat arena (23:30:00–23:30:10):
+Half of gnn2's crits and sprint hits landed at r = 0.80–1.40 (dist=1.07..1.60) while spamming strafe_dcrit / agro_crit_spam.
+Why did gnn2 get away with it? Because gnn1 kept respawning 2.5 blocks away into gnn2's air-crit chain (notice gnn2 kept streak=26 across multiple gnn1 deaths!) and the ~150ms ping blurred hitbox overlap.
+Against a low-ping HT3/LT2 human: Hovering in r = 0.8–1.5 jumping repeatedly lets a low-ping player either walk slightly past you (< 0.6 reach where aim_aligning breaks your swing) OR S-tap to 2.8 and hit you mid-rise (bot=air(0.33)) for full combo KB. (You can actually see gnn2 take hits whenever gnn1 did land a grounded sprint hit during gnn2's rise at 23:30:38.711Z, 40.428Z, 41.439Z.)
+Bug 5: three_blocker & 156ms S-TAP immediately eating counter-hits
+23:29:31.834Z [gnn1] three_blocker cd=8% → HURT 7ms later at r=2.74.
+23:29:49.180Z [gnn2] three_blocker cd=16% keys=[S+A] → HURT 1ms later at r=2.79.
+23:30:09.247Z [gnn5] S-TAP 156ms r=1.21 → HURT 29ms later → died.
+Why: Dropping forward sprint into S right after hitting when enemyCooldownProgress >= 0.82 (or right after a simultaneous trade) gives up KB resistance right as the opponent's swing arrives.
+Fix: Gate threeBlocker mid-combo AND long 135–156ms S-Tap behind enemyOnCooldown || enemyCooldownProgress < 0.75 (if they're ready to swing back within 1 tick at < 2.8 reach, hold W+SPR or micro-cut with 58ms sprint toggle rather than backing up with S!).
+Bug 6: forcedMove + wall-clipping breaks fallDistanceEst (fall=16.50!)
+Look at gnn3 from 23:30:17.378Z to 23:30:22.888Z:
+pos=34.62,71.92,38.70 colH=true onGround=false with forcedMove repeating every 150ms while fall climbs to 16.50!
+Because forcedMove snaps the bot onto a block edge with onGround=false and vel.y < 0, fallingTicks and fallDistanceEst never reset, AND obstacleYawOffset is disabled whenever distance <= 3.8 (Combat.js line ~787), so gnn3 stays wedged against the wall for 5 seconds.
+Fix: Reset this.fallingTicks = 0; this.fallDistanceEst = 0; on forcedMove (or if Math.abs(botPos.y - lastTickPos.y) < 0.002 for >= 3 ticks), and keep wall-detour strafing enabled even at distance <= 3.8 if colH && stalledTicks >= 3.
+
+(Quick note: this log is the gnn1–gnn5 FFA + AshLikesFood session from 23:29:21–23:31:15 rather than gnnn1 vs frisk—if you meant to paste the frisk duel log, drop that too. That said, this log is packed with exact diagnostic data that confirms several bottlenecks.)
+What This Log Proves Is Working Well
+Near-zero whiffs: Out of ~100+ swings across 5 bots in ~2 minutes, WHIFF_DETECTED only triggered twice (23:29:51.633 [gnn4] and 23:29:52.194 [gnn5]). computeEyeToAABBReach is super accurate.
+Tick-11 (84.6%) hits register cleanly: ADV84.6 SPRINT HIT and ADV84.6 CRIT x1.5 at cd=88–90%(11t) consistently land without weak hits (e.g., gnn2 at 23:29:22.100, gnn4 at 23:29:26.816, gnn5 at 23:29:29.970).
+Flyout Crit transitions look legit: Look at gnn2 at 23:30:52.109 → 52.311 (COMBO_HOLD -> FLYOUT_EXIT -> STRAFE FLYOUT CRIT x1.5) and 23:31:00.095—that sequence works nicely on flat ground (y = -60).
+6 Concrete Problems Caught Red-Handed in This Log
+These are the exact things that a low-ping player will farm, and fixing them will immediately raise the bot's consistency:
+1. sprint_start_guard Is Causing 20+ Self-Stalls (and Direct Deaths)
+Look at what happens when shouldSwingNow() wants to swing while updateMovement() still had sprint off:
+23:29:34.107 [gnn3]: HOLD reason=sprint_start_guard state=TRADE_EXCHANGE tag=combo_sprint dist=3.32(r=2.95) cd=89% → Next tick (34.157), target is at r=3.71 and gnn3 completely lost the hit.
+23:29:34.878 [gnn4]: HOLD reason=sprint_start_guard ... dist=3.08(r=2.66) cd=100% → 27ms later (34.905), gnn4 died before swinging.
+Same stall repeats at 23:29:26.834 [gnn5], 23:29:28.745 [gnn4], 23:29:32.692 [gnn3], 23:29:39.270 [gnn5], 23:30:14.693 [gnn4], 23:31:01.542 [gnn4].
+Why: shouldSwingNow() allows early/tactical hits (allowTacticalFastSprint, rebound_stap_combo, dcrit_backstab fallback) while updateMovement() is still running a tap, three_blocker, sidesweep, or crit-pause. Then tryAttack() sees tickCount <= sprintStartedTick and forces a 50ms wait.
+Fix (Combat.js): Compute const readyForGroundSprint = this.shouldSwingNow(ctx) (or share the exact same boolean helper) inside updateMovement() so sprint is pre-armed 2 ticks early (cd >= 0.72) whenever a grounded sprint swing can occur, and drop the this.tickCount <= this.sprintStartedTick check when forward && sprint were already turned on in updateMovement() on that tick (only enforce >= 1 tick if sprint was turned on inside tryAttack).
+2. crit_sprint_stop_guard Firing Inside tag=combo_sprint
+Look at these lines:
+23:29:33.380 [gnn3]: HOLD reason=crit_sprint_stop_guard state=TRADE_EXCHANGE tag=combo_sprint dist=2.33(r=1.73) cd=89%
+23:30:00.869 [gnn4]: HOLD reason=crit_sprint_stop_guard state=TRADE_EXCHANGE tag=combo_sprint dist=2.68(r=2.32) cd=100% (delayed 101ms until 00.970)
+23:30:18.839 [gnn2]: HOLD reason=crit_sprint_stop_guard ... tag=combo_sprint ... cd=97%
+23:30:38.536 [gnn5]: HOLD reason=crit_sprint_stop_guard ... tag=strafe_dcrit dist=3.06(r=2.68) cd=100% → missed the hit completely!
+Why: In shouldCommitAirCrit(ctx, wantsTimedCrit), when wantsTimedCrit is false (combo_sprint), the opportunistic branch (fallingTicks >= 2 && botVelY <= -0.18 && cooldownProgress >= 0.88) converts a combo_sprint swing into isCritStrike = true after updateMovement() already kept sprint ON—so tryAttack() blocks itself!
+Fix (Combat.js): In updateMovement(), drop sprint slightly earlier when shouldCommitAirCrit is true, OR in shouldCommitAirCrit() never hijack an airborne combo_sprint at cd >= 0.85 if this.isSprinting is already true (return false when this.isSprinting && ctx.cooldownProgress >= 0.85—just land the sprint hit immediately!).
+3. aim_aligning Blocking 100% Cooldown Hits at Point-Blank (r = 0.00–1.55)
+Look at how badly aim_aligning costs trades in close range:
+23:30:40.984 [gnn3]: HOLD reason=aim_aligning ... tag=combo_sprint dist=0.97(r=0.00) cd=97% → literally inside the enemy's hitbox (r=0.00), held the swing, and got hit 45ms later (41.029)!
+23:29:23.458 [gnn2]: dist=2.84(r=2.54) cd=100% → delayed 151ms.
+23:29:37.615 [gnn4]: dist=1.86(r=1.43) cd=100% → didn't hit until 38.026 (411ms later).
+23:30:49.160 [gnn2]: dist=1.44(r=1.11) cd=100% → delayed 150ms.
+Why: updateAim() lags aimTargetPos (trackAlpha = 0.56–0.78) and caps yaw step (maxStepYaw = 0.46 when close), so when someone passes close (r < 1.3), idealYaw flips fast and aimErrorYaw fails the cone check even though the enemy fills half your screen.
+Fix (Combat.js):
+At reach < 1.35, widen hitboxCone (or bypass aimErrorYaw when reach <= 0.75 and Math.abs(aimErrorYaw) < 1.1), and increase maxStepYaw / trackAlpha when reach < 1.8 && cooldownProgress >= 0.85 (trackAlpha = 0.92, maxStepYaw = 0.95).
+4. fallDistanceEst Runaway + colH=1 Wall-Pinning (fall = 16.50!)
+Look at gnn3 between 23:30:16 and 23:30:23:
+forcedMove pos=34.62,71.92,38.70 colH=true onGround=false repeats over and over while fall climbs to fall=8.32 → 10.63 → 12.49 → 14.34 → 16.50.
+Why: Whenever the bot is clipped on a block edge/ledge (colH=true, forcedMove), botOnGround stays false and botVelY stays -0.08, so this.fallDistanceEst += Math.abs(botVelY) keeps adding fake fall distance even though botPos.y is NOT moving downward! (It also looks like gnn3/gnn4/gnn5 are getting pushed into block corners because strafe_dcrit / dcrit_backstab strafes sideways into walls when colH=1.)
+Fix (Combat.js): Track actual prevBotY instead of integrating botVelY:
+Js
+const actualDrop = this.prevBotY !== null ? Math.max(0, this.prevBotY - botPos.y) : 0;
+this.prevBotY = botPos.y;
+if (botOnGround || botInWater || botVelY >= 0 || actualDrop < 0.01) {
+  if (botOnGround || botInWater || botVelY >= 0) {
+    this.fallingTicks = 0;
+    this.fallDistanceEst = 0;
+  }
+} else {
+  this.fallingTicks += 1;
+  this.fallDistanceEst += actualDrop;
+}
+And in updateObstacleState / updateMovement: if obs.collidedH for >= 2 ticks, temporarily suppress jump-crit strafing so it steps/clears the block cleanly instead of getting forcedMove-locked.
+5. Respawn / Post-Death Empty-Hand Swings (cd=292%–411%)
+Look at gnn1 right after respawns:
+23:30:06.912 [gnn1] cd=292%(21t)
+23:30:16.681 [gnn1] cd=353%(22t)
+23:30:50.307 [gnn1] cd=348%(21t)
+23:31:02.612 [gnn1] cd=293%(21t)
+23:31:06.960 [gnn1] cd=411%(28t)
+With a sword (625ms), 21 ticks (1050ms) is 168% (as gnn2 shows). Seeing 292%–411% at 21t means getHeldWeaponCooldown() returned 250ms (unarmed)—gnn1 was fighting empty-handed because manageKitAndSurvival() only checks equipWeapon every 200ms! That's a big reason gnn2 farmed streak=15 to streak=25 on gnn1 in that span.
+Fix: Immediately call equipWeapon() on spawn / startAttacking(), and in tryAttack() don't swing unarmed if a sword/axe exists in hotbar (swap to it first or trigger equipWeapon with a 0ms guard when heldItem isn't a weapon).
+6. mom=false Everywhere & Chest-Clipping (r = 0.07–0.50)
+Nearly 95%+ of [STATE] lines in the log print mom=false, so useLunge / useDoubleJump (hasFullMomentum) almost never activate. That happens because useStrafe stays on up to cd=0.64, leaving straightLineMs < 110 right up until the hit.
+During agro_crit_spam / strafe_dcrit (23:30:25–30, 23:30:07, 23:31:15), bots repeatedly drift to r = 0.07–0.50. Against a human low-ping player, chest-clipping inside 0.8 blocks makes it trivial for them to circle behind your updateAim lag and start a combo.
+Fix:
+Cut strafeCutoff slightly earlier (e.g. 0.56 instead of 0.64) or lower straightLineMs >= 80 so hasFullMomentum actually turns true before swings.
+In agro_crit_spam / dcrit_backstab, if reachDist < 1.35 and cooldownProgress < 0.72, tap S briefly in air instead of holding W straight through their chest.
+If you fix #1 (sprint_start_guard), #2 (crit_sprint_stop_guard on combo_sprint), #3 (aim_aligning at close range), #5 (respawn weapon check), plus the inverted crosshair-strafe sign from earlier, you'll eliminate almost all of the wasted 50–200ms holds visible in this log—which is exactly where low-ping players steal momentum. 
+
+
+Fix 1: Invert the Crosshair-Dodge Strafe Sign
+The Bug: In updateStrafe() and FLYOUT_EXIT inside updateMovement(), the code computes enemyAimOffset and does enemyAimOffset > 0 ? 'right' : 'left'. In Minecraft/Mineflayer, left moves toward positive relative X, so the bot cuts directly across the opponent’s crosshair instead of dodging away from it.
+The Fix: Flip both to enemyAimOffset > 0 ? 'left' : 'right'.
+Fix 2: Pre-Arm Sprint to Eliminate sprint_start_guard Stalls
+The Bug: shouldSwingNow() becomes ready to swing (e.g. at 84.6%+ cooldown or on tactical interrupts), but updateMovement() still had sprint off (due to a tap, spacing pause, or crit mode). tryAttack() then detects tickCount <= sprintStartedTick and aborts the swing for an entire 50ms tick.
+The Fix:
+In updateMovement(), pre-arm forward = true, sprint = true whenever cooldownProgress >= 0.72, unless actively committed to an air crit.
+Ensure readyForSprintStrike isn't blocked by wantsCritMode when grounded strikes or tactical fast sprints are valid.
+In tryAttack(), only force a 1-tick delay if sprint had to be turned on inside tryAttack(). If updateMovement() already set forward + sprint on that tick, allow the swing.
+Fix 3: Fix Sprint-Drop Timing for Air Crits (crit_sprint_stop_guard)
+The Bug: tryAttack() blocks critical hits if sprint was active within 35ms. Currently, updateMovement() drops sprint too late in the jump arc, so at cd = 97–100%, crit_sprint_stop_guard halts the bot mid-air.
+The Fix: When committed to a timed crit, drop sprint earlier in updateMovement() (by cooldownProgress >= 0.56 or when vertical velocity drops below +0.22), ensuring sprint has been completely off for at least 1 tick before Tick 8 arrives.
+Fix 4: Stop three_blocker & Long S-Tap Counter-Hit Feeds
+The Bug: At cd = 8%–16% right after landing a hit, the bot was dropping into a 135–156ms S-Tap or three_blocker even when the opponent was already off cooldown and swinging back—giving up knockback resistance and eating hits.
+The Fix:
+In schedulePostHitTap(): if enemyReadyToSwing && !enemyOnCooldown, use the short 58ms Sprint Toggle (holding W) instead of dropping into a long S-Tap.
+In CombatAI.js: Gate threeBlocker mid-combo behind !enemyReadyToSwing.
+2. Aim & Target Tracking Fixes (Combat.js)
+Fix 5: Remove Point-Blank Aim Freezes (aim_aligning at r < 1.4)
+The Bug: In updateAim(), torsoDriftAmt (sinusoidal offset) and velocity lead get added to aimPoint. When distance is < 1.4 blocks (or overlapping at r = 0.00), this offset can place aimPoint behind the bot’s eyes, flipping idealYaw 180° and triggering aim_aligning holds.
+The Fix:
+Zero out torsoDriftAmt and lead offsets whenever reachDist < 1.45 (aim directly at targetPos).
+In tryAttack(), bypass the aimErrorYaw check completely when reach < 0.85, and widen the tolerance cone inside 1.4 blocks (Math.atan2(0.50, Math.max(0.30, reach))).
+Fix 6: Reset Aim on Teleports, Respawns, and Forced Moves
+The Bug: When a bot respawns or gets knocked sharply (forcedMove), updateAim() smoothed yaw across several ticks (trackAlpha = 0.56–0.78), holding swings for 100–150ms while re-centering.
+The Fix: Hook bot.on('forcedMove') to set this.aimInitialized = false, resetting aimVelYaw = 0 and snapping yaw/pitch immediately to the target on the next tick.
+3. Attack Execution & Tick Math Fixes (Combat.js)
+Fix 7: Enforce a Strict 550ms Floor for Tick 11 Advantage Hits
+The Bug: In isSwordAdvantageTickReady(), Math.floor(625 * 0.846) evaluates to 528ms. On low ping or slight timer jitter, sending a swing at 530ms can register at server Tick 10 (0.84F <= 0.90F), resulting in a weak hit with zero sprint knockback and no crit multiplier.
+The Fix: Change the condition to require elapsedMs >= 550 && ticksSinceReset >= 11.
+Fix 8: Prevent Air-Crit Deadlocks in Close Range (wait_tick8_crit_fall)
+The Bug: At point-blank range (r < 2.0), shouldCommitAirCrit() continued waiting for Tick 8 fall velocity (FALLING_CRIT_VEL_Y = -0.18) even at cd = 100%, refusing to take a grounded or rising counter-hit and freezing until killed.
+The Fix: In shouldCommitAirCrit(), bail out of waiting for Tick 8 if cooldownProgress >= 0.88 && botVelY > -0.10 && reach <= 2.15. Take the immediate attack rather than getting anti-aired.
+Fix 9: Don't Convert Running combo_sprint Hits into Crits
+The Bug: In shouldCommitAirCrit(), when wantsTimedCrit was false, falling with sprint on sometimes converted an attack into an opportunistic crit, which then collided with tryAttack()'s sprint guard.
+The Fix: In shouldCommitAirCrit(), if isSprinting is active and cooldownProgress >= 0.85, return false—let the sprint hit land immediately without stalling.
+Fix 10: Fix fallDistanceEst Wall-Pinning Runaway (fall = 16.50)
+The Bug: When wedged against a block edge (colH = true, forcedMove), botOnGround stayed false and botVelY stayed -0.08, causing fallDistanceEst to accumulate infinitely.
+The Fix: Track actual vertical position delta (prevBotY - botPos.y). Reset fallingTicks and fallDistanceEst to 0 whenever botOnGround, botInWater, botInCobweb, botVelY >= 0, or when actual vertical drop is < 0.01 for consecutive ticks. Also reset both on forcedMove.
+Fix 11: Instant Weapon Equip on Respawn
+The Bug: After dying, bots swung empty-handed at cd = 292%–411% (unarmed 250ms base) because manageKitAndSurvival() only checked inventory every 200ms.
+The Fix: Equip the weapon immediately in startAttacking() and on world spawn. In tryAttack(), if heldCategory === 'unarmed', trigger equipWeapon(true) immediately before attempting to swing.
+4. AI Decision & Neutral Timing Fixes (CombatAI.js)
+Fix 12: Tone Down Neutral Jump Crits on Low Ping (highPingCritInit)
+The Bug: In neutral, highPingCritInit jumped into a 400ms crit arc whenever enemyCooldownProgress < 0.78. Against a 20ms player, that 400ms arc is easily reactable and leads directly to getting anti-aired.
+The Fix: When !isHighPing, gate neutral jumps behind !targetAimingAtMe || enemyCooldownProgress < 0.55.
+
+use this instead of the normal minflayer physics so physics look human https://github.com/trqxyz/SpectraPhysics
+
+NEW HEALING SYSTEM
+⚠️ STRICT INSTRUCTIONS FOR THE CODING AI (READ BEFORE WRITING CODE)
+SCOPE — HEALING ONLY: Implement only the Healing, Totem Offhand, Splash Potion, Golden Apple, and Healing-Pacing/Movement state machine specified below.
+DO NOT IMPLEMENT ENDER PEARLS: Do not write pearl-throwing logic, pearl trajectory math, pearl-gapping, or pearl inventory management yet. Create only empty interface hooks/stubs (e.g., HealingContextHooks.tryPearlEscape() returning false) so the engine is architecturally ready for the Pearl module in a future phase.
+DO NOT IMPLEMENT MENDING / XP REPAIR: Do not write XP bottle throwing, armor durability repair loops, or mending-swap logic yet. Create only a clean placeholder field/hook (e.g., getArmorDurabilityRiskFactor() returning 1.0) so it plugs straight into the formula later.
+The Unified Dynamic Healing Engine (HT1 Architecture v2)
+Instead of disconnected if (hp < X) checks, the bot evaluates two decoupled metrics every physics tick (50ms):
+DangerScore — Controls healing item choice (Gapple vs. Splash Pot), disengage vs. pressure, and pacing.
+LethalPopCheck — Controls Zero-Tick Totem Offhand swaps independently, preventing the oscillation bug where equipping a Totem artificially lowers DangerScore.
+1. The Core Math (Decoupled)
+A. Effective Survival Buffer (Denominator — NO Totem Inflation)
+Measures actual hit points available before popping/dying. Do NOT add +12.0 for holding a Totem here (otherwise swapping a Totem in immediately drops DangerScore and cancels Band 4 potting).
+EffectiveSurvivalBuffer
+=
+(
+HP
++
+Absorption
+)
+×
+ArmorToughnessFactor
++
+RegenBonus
++
+EffectiveShieldBuffer
+EffectiveSurvivalBuffer=(HP+Absorption)×ArmorToughnessFactor+RegenBonus+EffectiveShieldBuffer
+Real Health + Absorption: Red hearts + golden hearts (e.g., 20.0 + 4.0).
+Armor Toughness Factor:
+Full Diamond: 1.0
+Full Netherite: 1.35
+(Future Hook) Multiply by hooks.getArmorDurabilityRiskFactor() (currently hardcoded to 1.0; will drop below 1.0 once the Mending/Durability module is added).
+Regen II Bonus: If Regeneration II is active with remaining duration > 3.0s: +4.0.
+Effective Shield Buffer:
+Holding active Shield AND not on cooldown AND opponent is NOT holding an Axe: +4.0.
+Otherwise (empty, food, shield on cooldown, or opponent holding an Axe): 0.0.
+B. Incoming Burst Risk (Numerator)
+Measures realistic lethal burst the enemy can land in the next 1.5s:
+IncomingBurstRisk
+=
+(
+BaseEnemyCrit
+×
+StrengthMod
+×
+VulnerabilityMod
++
+RecentPressure
+)
+×
+ProximityFactor
+IncomingBurstRisk=(BaseEnemyCrit×StrengthMod×VulnerabilityMod+RecentPressure)×ProximityFactor
+Base Enemy Crit: Estimated single 1.5x crit against current armor (5.5 on Prot IV Netherite, 10.0 on Prot IV Diamond).
+Strength Modifier: 1.5 if opponent has Strength II active (or assumed active in standard pot/SMP kits), else 1.0.
+Vulnerability Multipliers (Stacking):
+Bot is in a Cobweb: × 1.6
+Bot's Shield is Disabled (on cooldown): × 1.3
+Bot is Airborne / Rising (cannot jump-reset): × 1.25
+Recent Pressure: Raw damage taken by the bot over the last 1.5s (30 ticks) rolling window.
+Proximity & Closing Factor:
+dist < 2.4m and enemy approaching: 1.5
+2.4m <= dist <= 4.5m: 1.0
+dist > 4.5m and enemy retreating / eating / potting: 0.4
+C. Final Danger Score & Economy Threshold Shift
+DangerScore
+=
+IncomingBurstRisk
+EffectiveSurvivalBuffer
+DangerScore= 
+EffectiveSurvivalBuffer
+IncomingBurstRisk
+​
+ 
+Resource Economy Adjustment (Dynamic Band 4 Threshold T_crit):
+Default T_crit = 1.00.
+Last-Totem Conservation: If totemCount <= 1 AND splashPotCount >= 2: lower T_crit to 0.88 (pot earlier so you do not lose your final totem).
+Pot-Empty / Totem-Rich Aggro: If splashPotCount == 0 AND totemCount >= 3: raise T_crit to 1.20 (rely on Totem pop's 45s Regen II instead of panic-disengaging).
+D. Independent LethalPopCheck (Totem Offhand Controller)
+Runs every tick before Band actions:
+Calculate MaxSingleHitBurst = (BaseEnemyCrit * StrengthMod * VulnerabilityMod) * 1.15 (safety margin).
+Equip Totem to Offhand immediately if ANY of these are true:
+(HP + Absorption) * ArmorToughnessFactor <= MaxSingleHitBurst AND enemyDist <= 4.5m
+DangerScore >= T_crit
+Bot is stuck in a Cobweb with enemyDist < 3.5m and HP <= 12.0
+Note: Only swap Shield/Food back to offhand when DangerScore < 0.60 and LethalPopCheck is false.
+2. Dynamic Operational Bands
+Text
+0.0                      0.35                     0.70                   T_crit (0.88–1.20)
+ ├────────────────────────┼────────────────────────┼────────────────────────┤
+ │       LOW DANGER       │     MEDIUM DANGER      │      HIGH DANGER       │    CRITICAL
+ │    (Melee / Aggro)     │   (Tempo / Pre-Gap)    │  (Disengage -> Gap)    │ (Totem + Vectored Pot)
+Band 1: Low Danger (DangerScore < 0.35)
+Behavior: 100% Melee & Pressure.
+Healing: Completely locked. Do not pot, do not gap, do not back off. Exploit health/armor lead to trade and drain enemy armor/healing.
+Band 2: Medium Danger / Tempo Gap (0.35 <= DangerScore < 0.70)
+Behavior: Opportunistic Sustain.
+Actions:
+Symmetric Mirror Gap: If opponent starts eating a Gapple or potting at dist >= 3.0m, immediately match them tick-for-tick (maintains Absorption & Saturation parity).
+Saturation Refill: If foodLevel < 18 or saturation == 0: disengage on next KB hit and eat a Golden Apple.
+Trap Window Gap: If opponent is stuck in a cobweb or shield-stunned (dist 2.2m–2.8m), take the free Gapple right in front of them.
+Band 3: High Danger (0.70 <= DangerScore < T_crit)
+Behavior: Create Window 
+→
+→
+ Consume. Eating in the enemy's face is forbidden.
+Branch A — Normal Ground (!botInCobweb):
+Land a Knockback Sprint Hit or execute a Flyout Exit (Hit -> S-tap + Jump).
+(Optional) Place a defensive cobweb between bot and enemy if available.
+Verify dist >= 5.0 blocks (or enemy is retreating); then start eating Golden Apple.
+Branch B — Cobwebbed Override (botInCobweb == true):
+NEVER attempt a Knockback Sprint Hit + 5.0m disengage while webbed (causes movement softlock).
+Execution order:
+Call if (hooks.tryPearlEscape()) return; (stubbed false for now).
+If splashPotCount > 0 and HP <= 14.0: execute Band 4 Splash Pot instead of gapping.
+Otherwise: place water bucket / break web / hold defensive melee + Totem offhand until free of the web.
+Band 4: Critical / Lethal Range (DangerScore >= T_crit)
+Behavior: Emergency Survival.
+Step 1 (Zero-Tick Totem): LethalPopCheck guarantees Totem is already in Offhand.
+Step 2 (Proximity & Pot Handling):
+If enemyDist < 3.5m: GAPPLES ARE BANNED. Never start a 1.6s eat inside sword reach.
+If splashPotCount > 0 — Velocity-Vectored Splash Pot (DO NOT heal the enemy!):
+Case 1 (Standard Critical, HP > 4.0 or space available): Hit away (if facing) 
+→
+→
+ Sprint-Jump away (180° yaw turn) 
+→
+→
+ aim pitch ~65°–75° ahead of your sprint vector and throw Splash Potion of Healing II so the splash hits your feet as you pass through it while leaving the enemy outside the 4.0m splash radius 
+→
+→
+ snap yaw back.
+Case 2 (Body-blocked / Instant Death HP <= 4.0 and enemy < 2.2m): Throw downward (pitch 90°) immediately—surviving beats denying splash healing.
+If still critical after 1 pot: Double-Pot along sprint vector (Sprint-Jump -> Pot -> Pot).
+If splashPotCount == 0:
+Call if (hooks.tryPearlEscape()) return; (stubbed false for now).
+Fallback (until Pearl module exists): Place defensive cobweb / knockback sprint hit + shield/totem stall until dist >= 5.0m, then emergency gap.
+If enemyDist >= 3.5m and safe spacing is expanding:
+If HP <= 8.0 and splashPotCount > 0: throw 1 forward-vectored Splash Pot while moving away, then immediately transition into a Gapple.
+Otherwise execute Band 3 disengage 
+→
+→
+ Gapple.
+3. Universal Tactical Rules (V2)
+Rule I: Symmetric Opponent Check (Punish vs. Mirror)
+Before committing to a Golden Apple in Band 2 or Band 3:
+Enemy gapping at dist >= 3.0m 
+→
+→
+ Mirror Gap immediately.
+Enemy starts gapping close (dist < 2.6m) 
+→
+→
+ Cancel healing desire and run Gap Punish: land 3 crits -> 1 falling sprint hit 
+→
+→
+ then eat your own Gapple while they are knocked back.
+Rule II: The Fake-Gap Cancel (Universal Punish)
+While actively eating a Golden Apple:
+If enemy turns their back (yaw difference > 1.65 rad) OR drops guard to start eating at dist < 3.2m:
+Immediately release right-click, swap to Sword, and execute an instant 1.5x backstab crit (dcrit_backstab).
+Rule III: Server-Confirmed Zero-Tick Fast-Gapping (FIXED)
+Do NOT blindly release right-click 60ms early (causes server-side eat cancellations and wasted time).
+Execution:
+Hold USE_ITEM until the server confirms consumption (useItemRemaining <= 0 / stack decrement / Absorption gain packet).
+The exact tick consumption is confirmed, immediately release USE_ITEM, swap to Sword, and buffer W + Sprint + Attack on that same physics tick so zero ticks are wasted in post-eat idle delay.
+Rule IV: Gap Hysteresis (Anti-Cancel Lock)
+Once committed to a Golden Apple and elapsed eat time > 12 ticks (600ms):
+Do NOT abort just because natural regen or absorption nudged DangerScore across a threshold.
+Only abort if:
+Rule II (Fake-Gap Punish) triggers.
+Enemy breaches < 2.4m with weapon ready AND (DangerScore >= T_crit OR LethalPopCheck == true), forcing immediate Totem + Vectored Splash Pot.

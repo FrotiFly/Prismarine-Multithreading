@@ -52,6 +52,9 @@ function appendDebugLog(line) {
 
 const bots = [];
 let isShuttingDown = false;
+let botsEnabled = true;
+let spawnSessionId = 0;
+let lifecycleChain = Promise.resolve();
 
 function readCpuTimesAggregate() {
   const cpus = os.cpus() || [];
@@ -224,7 +227,7 @@ class MCBot {
   }
 
   initBot() {
-    if (isShuttingDown) return;
+    if (isShuttingDown || !botsEnabled) return;
 
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -235,6 +238,8 @@ class MCBot {
     this.lastElu = null;
     this.cpuPercent = 0;
 
+    const password = config.bots?.Password || 'BotPass1234';
+
     const worker = new Worker('./botWorker.js', {
       workerData: {
         username: this.username,
@@ -242,6 +247,7 @@ class MCBot {
         host: this.host,
         port: this.port,
         version: this.version,
+        password,
         ffa: Boolean(config.bots?.FFA),
         debug: Boolean(config.bots?.Debug || process.env.DEBUG === '1' || process.env.DEBUG === 'true'),
       },
@@ -262,6 +268,12 @@ class MCBot {
           this.setState('spawned', 'Spawned in world');
           console.log(`[${this.username}] Spawned in world`);
           appendDebugLog(`[${this.username}][WORKER] Spawned in world`);
+          break;
+        case 'auth':
+          this.lastEvent = message.detail || 'Authenticating';
+          this.updatedAt = new Date().toISOString();
+          console.log(`[${this.username}] ${this.lastEvent}`);
+          appendDebugLog(`[${this.username}][AUTH] ${this.lastEvent}`);
           break;
         case 'metrics':
           if (typeof message.heapUsedMB === 'number') this.heapUsedMB = message.heapUsedMB;
@@ -287,9 +299,15 @@ class MCBot {
           this.reconnect();
           break;
         case 'error':
-          this.setState('error', `Error: ${message.error}`);
-          console.error(`[${this.username}] Worker encountered an error:`, message.error);
-          appendDebugLog(`[${this.username}][ERROR] ${message.error}`);
+          if (message.transient) {
+            this.setState('reconnecting', `Connection retry: ${message.error}`);
+            console.warn(`[${this.username}] Transient connection error: ${message.error}`);
+            appendDebugLog(`[${this.username}][CONN] ${message.error}`);
+          } else {
+            this.setState('error', `Error: ${message.error}`);
+            console.error(`[${this.username}] Worker encountered an error:`, message.error);
+            appendDebugLog(`[${this.username}][ERROR] ${message.error}`);
+          }
           this.reconnect();
           break;
         default:
@@ -310,7 +328,7 @@ class MCBot {
       this.worker = null;
       this.lastElu = null;
       this.cpuPercent = 0;
-      if (!isShuttingDown && code !== 0 && !this.reconnectTimer) {
+      if (!isShuttingDown && botsEnabled && code !== 0 && !this.reconnectTimer) {
         this.setState('exited', `Worker exited with code ${code}`);
         console.warn(`[${this.username}] Worker exited with code ${code}`);
         this.reconnect();
@@ -319,7 +337,7 @@ class MCBot {
   }
 
   reconnect() {
-    if (isShuttingDown || this.reconnectTimer) return;
+    if (isShuttingDown || !botsEnabled || this.reconnectTimer) return;
 
     if (this.worker) {
       const oldWorker = this.worker;
@@ -334,12 +352,13 @@ class MCBot {
 
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
+      if (isShuttingDown || !botsEnabled) return;
       console.log(`[${this.username}] Attempting to reconnect (attempt #${this.reconnectAttempts})...`);
       this.initBot();
     }, delay);
   }
 
-  destroy() {
+  async stopBot() {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -347,9 +366,22 @@ class MCBot {
     if (this.worker) {
       const w = this.worker;
       this.worker = null;
-      return w.terminate().catch(() => {});
+      this.lastElu = null;
+      this.cpuPercent = 0;
+      this.heapUsedMB = 0;
+      this.heapTotalMB = 0;
+      this.pingMs = null;
+      try {
+        w.postMessage({ type: 'disconnect' });
+      } catch (_) {}
+      await sleep(120);
+      await w.terminate().catch(() => {});
     }
-    return Promise.resolve();
+    this.setState('stopped', 'Stopped by user');
+  }
+
+  destroy() {
+    return this.stopBot();
   }
 
   toJSON() {
@@ -371,17 +403,54 @@ class MCBot {
   }
 }
 
-async function spawnBots() {
-  const prefix = config.bots?.Username || 'gnn';
+async function spawnBots(sessionId = spawnSessionId) {
+  const prefix = config.bots?.Username || 'hnn';
   for (let i = 0; i < NUM_BOTS; i++) {
-    if (isShuttingDown) break;
+    if (isShuttingDown || !botsEnabled || sessionId !== spawnSessionId) break;
     const username = `${prefix}${i + 1}`;
     console.log(`${username} Attempting to connect`);
     new MCBot(username, i);
     if (i < NUM_BOTS - 1 && SPAWN_DELAY > 0) {
-      await sleep(SPAWN_DELAY);
+      const deadline = Date.now() + SPAWN_DELAY;
+      while (Date.now() < deadline) {
+        if (isShuttingDown || !botsEnabled || sessionId !== spawnSessionId) return;
+        await sleep(Math.min(200, deadline - Date.now()));
+      }
     }
   }
+}
+
+function runLifecycleTask(task) {
+  lifecycleChain = lifecycleChain.then(task, task);
+  return lifecycleChain;
+}
+
+function stopAllBots() {
+  return runLifecycleTask(async () => {
+    botsEnabled = false;
+    spawnSessionId += 1;
+    console.log('[SYSTEM] Stopping all bots from dashboard...');
+    appendDebugLog('[SYSTEM] Stopping all bots from dashboard');
+    await Promise.all(bots.map((b) => b.stopBot()));
+  });
+}
+
+function startAllBots() {
+  return runLifecycleTask(async () => {
+    if (isShuttingDown) return;
+    if (botsEnabled && bots.some((b) => b.worker || b.reconnectTimer)) {
+      return;
+    }
+    botsEnabled = true;
+    const sessionId = ++spawnSessionId;
+    await Promise.all(bots.map((b) => b.stopBot()));
+    bots.length = 0;
+    console.log('[SYSTEM] Starting all bots from dashboard...');
+    appendDebugLog('[SYSTEM] Starting all bots from dashboard');
+    spawnBots(sessionId).catch((err) => {
+      console.error('Failed to spawn bots:', err?.message || err);
+    });
+  });
 }
 
 function escapeHtml(value) {
@@ -586,20 +655,70 @@ function renderStatusHtml() {
       border-radius: 8px;
       font-size: 13px;
     }
+    .topbar-right {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 14px;
+    }
+    .bot-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 7px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 140ms ease, border-color 140ms ease, opacity 140ms ease;
+    }
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .btn-start {
+      background: rgba(34, 197, 94, 0.14);
+      border-color: rgba(34, 197, 94, 0.45);
+      color: #86efac;
+    }
+    .btn-start:hover:not(:disabled) {
+      background: rgba(34, 197, 94, 0.24);
+    }
+    .btn-stop {
+      background: rgba(239, 68, 68, 0.14);
+      border-color: rgba(239, 68, 68, 0.45);
+      color: #fca5a5;
+    }
+    .btn-stop:hover:not(:disabled) {
+      background: rgba(239, 68, 68, 0.24);
+    }
   </style>
 </head>
 <body>
   <div class="container">
     <header class="topbar">
       <h1>Prismarine Multithreading</h1>
-      <div class="meta">
-        <span>${serverLabel}</span>
-        <span class="sep" aria-hidden="true">&middot;</span>
-        <span>MC ${versionLabel}</span>
-        <span class="sep" aria-hidden="true">&middot;</span>
-        <span id="meta-workers">${NUM_BOTS} workers</span>
-        <span class="sep" aria-hidden="true">&middot;</span>
-        <span id="meta-uptime">Uptime --</span>
+      <div class="topbar-right">
+        <div class="meta">
+          <span>${serverLabel}</span>
+          <span class="sep" aria-hidden="true">&middot;</span>
+          <span>MC ${versionLabel}</span>
+          <span class="sep" aria-hidden="true">&middot;</span>
+          <span id="meta-workers">${NUM_BOTS} workers</span>
+          <span class="sep" aria-hidden="true">&middot;</span>
+          <span id="meta-uptime">Uptime --</span>
+        </div>
+        <div class="bot-controls">
+          <button id="btn-start" class="btn btn-start" type="button" onclick="controlBots('start')">Start Bots</button>
+          <button id="btn-stop" class="btn btn-stop" type="button" onclick="controlBots('stop')">Stop All Bots</button>
+        </div>
       </div>
     </header>
 
@@ -751,6 +870,42 @@ function renderStatusHtml() {
       );
     }
 
+    let controlBusy = false;
+
+    function syncControlButtons(botsEnabled) {
+      if (controlBusy) return;
+      const startBtn = document.getElementById('btn-start');
+      const stopBtn = document.getElementById('btn-stop');
+      startBtn.textContent = 'Start Bots';
+      stopBtn.textContent = 'Stop All Bots';
+      startBtn.disabled = Boolean(botsEnabled);
+      stopBtn.disabled = !Boolean(botsEnabled);
+    }
+
+    async function controlBots(action) {
+      if (controlBusy) return;
+      controlBusy = true;
+      const startBtn = document.getElementById('btn-start');
+      const stopBtn = document.getElementById('btn-stop');
+      const errBanner = document.getElementById('error-banner');
+      startBtn.disabled = true;
+      stopBtn.disabled = true;
+      if (action === 'stop') stopBtn.textContent = 'Stopping...';
+      else startBtn.textContent = 'Starting...';
+
+      try {
+        const res = await fetch('/api/bots/' + action, { method: 'POST' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        errBanner.style.display = 'none';
+      } catch (err) {
+        errBanner.textContent = 'Failed to ' + action + ' bots (' + (err.message || err) + ').';
+        errBanner.style.display = 'block';
+      } finally {
+        controlBusy = false;
+        await refresh();
+      }
+    }
+
     async function refresh() {
       const errBanner = document.getElementById('error-banner');
       try {
@@ -759,12 +914,15 @@ function renderStatusHtml() {
         const data = await res.json();
         errBanner.style.display = 'none';
 
+        syncControlButtons(data.botsEnabled !== false);
         updateTelemetry(data.system);
 
         const bots = data.bots || [];
         const spawnedCount = bots.filter((b) => b.status === 'spawned').length;
         document.getElementById('meta-workers').textContent =
-          spawnedCount + '/' + bots.length + ' spawned';
+          data.botsEnabled === false
+            ? 'Stopped'
+            : spawnedCount + '/' + bots.length + ' spawned';
 
         const tbody = document.getElementById('bots-body');
         tbody.innerHTML = '';
@@ -773,7 +931,9 @@ function renderStatusHtml() {
           const row = document.createElement('tr');
           const cell = document.createElement('td');
           cell.colSpan = 8;
-          cell.textContent = 'Spawning bot workers...';
+          cell.textContent = data.botsEnabled === false
+            ? 'All bots stopped. Click Start Bots to join.'
+            : 'Spawning bot workers...';
           row.appendChild(cell);
           tbody.appendChild(row);
           return;
@@ -783,7 +943,7 @@ function renderStatusHtml() {
           const row = document.createElement('tr');
           const statusCls = bot.status === 'spawned'
             ? 'state-ok'
-            : (bot.status === 'error' || bot.status === 'kicked' || bot.status === 'exited')
+            : (bot.status === 'error' || bot.status === 'kicked' || bot.status === 'exited' || bot.status === 'stopped')
               ? 'state-err'
               : 'state-warn';
           const updatedTime = bot.updatedAt ? new Date(bot.updatedAt).toLocaleTimeString() : '--';
@@ -813,16 +973,31 @@ function renderStatusHtml() {
 </html>`;
 }
 
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', activeWorkers: bots.length }));
+    res.end(JSON.stringify({ status: 'ok', botsEnabled, activeWorkers: bots.length }));
+    return;
+  }
+
+  if (req.url === '/api/bots/stop' && req.method === 'POST') {
+    await stopAllBots();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, botsEnabled, bots: bots.map((b) => b.toJSON()) }));
+    return;
+  }
+
+  if (req.url === '/api/bots/start' && req.method === 'POST') {
+    await startAllBots();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, botsEnabled, bots: bots.map((b) => b.toJSON()) }));
     return;
   }
 
   if (req.url === '/api/status') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
+      botsEnabled,
       server: config.server,
       botsConfig: config.bots,
       optimizations: config.Optimizations,

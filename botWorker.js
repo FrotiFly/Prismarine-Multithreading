@@ -1,4 +1,5 @@
 const mineflayer = require('mineflayer');
+const spectraPhysics = require('spectra-physics');
 const armorManager = require('mineflayer-armor-manager');
 const { isMainThread, parentPort, workerData } = require('worker_threads');
 const { Vec3 } = require('vec3');
@@ -32,16 +33,27 @@ function postStatus(type, payload = {}) {
 }
 
 process.on('uncaughtException', (err) => {
+  const shortMsg = err?.message || String(err);
   const message = err instanceof Error ? err.stack || err.message : String(err);
-  console.error('Unhandled worker error:', message);
-  postStatus('error', { error: err?.message || String(err) });
+  const transient = isTransientNetworkError(shortMsg);
+  if (transient) {
+    console.warn('Transient worker network error:', shortMsg);
+  } else {
+    console.error('Unhandled worker error:', message);
+  }
+  postStatus('error', { error: shortMsg, transient });
   process.exit(1);
 });
 
 process.on('unhandledRejection', (err) => {
   const message = err instanceof Error ? err.message : String(err);
-  console.error('Unhandled worker rejection:', message);
-  postStatus('error', { error: message });
+  const transient = isTransientNetworkError(message);
+  if (transient) {
+    console.warn('Transient worker network rejection:', message);
+  } else {
+    console.error('Unhandled worker rejection:', message);
+  }
+  postStatus('error', { error: message, transient });
 });
 
 async function startFfaMode(bot) {
@@ -61,8 +73,15 @@ async function startFfaMode(bot) {
   }
 }
 
+function isTransientNetworkError(msg = '') {
+  return /ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EPIPE|EAI_AGAIN|socketClosed/i.test(
+    String(msg)
+  );
+}
+
 function initBot() {
-  const { username, host, port, version, ffa, debug, botIndex } = workerData;
+  const { username, host, port, version, ffa, debug, botIndex, password: configuredPassword } = workerData;
+  const authPassword = configuredPassword || 'BotPass1234';
   patchModernKnockbackVelocity(version);
 
   const bot = mineflayer.createBot({
@@ -70,7 +89,127 @@ function initBot() {
     port: Number(port),
     username,
     version,
+    hideErrors: true,
+    logErrors: false,
+    plugins: {
+      physics: spectraPhysics({
+        turnSpeed: 180,
+        autoEat: false,
+        autoArmor: false,
+        mlg: false,
+      }),
+    },
   });
+
+  if (parentPort) {
+    parentPort.on('message', (msg) => {
+      if (msg?.type === 'disconnect') {
+        try {
+          bot.combat?.stop?.(false);
+        } catch (_) {}
+        try {
+          bot.quit('Stopped from dashboard');
+        } catch (_) {}
+      }
+    });
+  }
+
+  let authLoggedIn = false;
+  let authAttempted = false;
+  let lastAuthAttemptAt = 0;
+  let lastAuthAction = '';
+  let registerAttemptCount = 0;
+
+  const triggerFfaIfNeeded = () => {
+    if (!ffa || bot.combat?.inCombat) return;
+    setTimeout(() => {
+      if (!bot.combat?.inCombat) {
+        startFfaMode(bot).catch(() => {});
+      }
+    }, 600);
+  };
+
+  const sendAuthCommand = (action, commandText, detail) => {
+    const now = Date.now();
+    if (action === lastAuthAction && now - lastAuthAttemptAt < 1200) return;
+    if (now - lastAuthAttemptAt < 350) return;
+    authAttempted = true;
+    lastAuthAttemptAt = now;
+    lastAuthAction = action;
+    bot.chat(commandText);
+    bot.combat?.debugLog('AUTH', detail);
+    postStatus('auth', { username, detail });
+  };
+
+  const handleAuthMessage = (rawText) => {
+    const clean = String(rawText || '').replace(/§[0-9a-fk-or]/gi, '').trim();
+    if (!clean || /^<\w+>/.test(clean)) return;
+    const lower = clean.toLowerCase();
+
+    if (!authLoggedIn && clean.length <= 240) {
+      bot.combat?.debugLog('AUTH_MSG', clean);
+    }
+
+    if (
+      /successfully\s*(logged\s*in|registered)|you\s+(?:are\s+(?:now\s+)?logged\s*in|have\s+been\s+registered)|already\s+logged\s*in|login\s+successful|registration\s+successful/i.test(
+        lower
+      )
+    ) {
+      if (!authLoggedIn) {
+        authLoggedIn = true;
+        authAttempted = true;
+        bot.combat?.debugLog('AUTH', `Authenticated: ${clean}`);
+        postStatus('auth', { username, detail: 'Authenticated with AuthMe' });
+        triggerFfaIfNeeded();
+      }
+      return;
+    }
+
+    if (authLoggedIn) return;
+
+    if (/exceeded\s+the\s+maximum\s+number\s+of\s+registrations/i.test(lower)) {
+      authAttempted = true;
+      lastAuthAction = 'max-reg';
+      lastAuthAttemptAt = Date.now() + 300000;
+      postStatus('auth', { username, detail: 'Blocked by server max registrations per IP' });
+      return;
+    }
+
+    if (/already\s+registered|account\s+already\s+exists|username\s+is\s+already\s+registered/i.test(lower)) {
+      sendAuthCommand('login', `/login ${authPassword}`, 'Already registered, sending /login');
+      return;
+    }
+
+    if (/(?:not|isn't|is\s+not|haven't)\s+registered|register\s+first|no\s+account/i.test(lower)) {
+      registerAttemptCount += 1;
+      const useSingle = registerAttemptCount % 2 === 0;
+      const cmd = useSingle ? `/register ${authPassword}` : `/register ${authPassword} ${authPassword}`;
+      sendAuthCommand('register', cmd, `Not registered, sending /register (${useSingle ? '1-arg' : '2-arg'})`);
+      return;
+    }
+
+    if (
+      lastAuthAction === 'register' &&
+      /usage:\s*\/reg(?:ister)?\s+<\S+>\s*$/i.test(lower)
+    ) {
+      sendAuthCommand('register-single', `/register ${authPassword}`, 'Retrying /register with single password');
+      return;
+    }
+
+    if (/\/reg(?:ister)?\b|please[,\s]+register|need\s+to\s+register|register\s+with\b/i.test(lower)) {
+      registerAttemptCount += 1;
+      const explicitlyTwoArgs = /\/reg(?:ister)?\s+<\S+>\s+<\S+>|confirm|repeat/i.test(lower);
+      const explicitlyOneArg = /\/reg(?:ister)?\s+<\S+>(?:[.!]|\s|$)/i.test(lower) && !explicitlyTwoArgs;
+      const useSingle = explicitlyOneArg || (!explicitlyTwoArgs && registerAttemptCount % 2 === 0);
+      const cmd = useSingle ? `/register ${authPassword}` : `/register ${authPassword} ${authPassword}`;
+      sendAuthCommand('register', cmd, `AuthMe prompt detected, sending /register (${useSingle ? '1-arg' : '2-arg'})`);
+      return;
+    }
+
+    if (/\/l(?:ogin)?\b|please[,\s]+log\s*in|need\s+to\s+log\s*in|log\s*in\s+with\b/i.test(lower)) {
+      sendAuthCommand('login', `/login ${authPassword}`, 'AuthMe prompt detected, sending /login');
+    }
+  };
 
   bot.loadPlugin(armorManager);
   bot.loadPlugin(commonsense);
@@ -83,6 +222,14 @@ function initBot() {
       postStatus('debugLog', { username, entry });
     };
     loadedBot.combat.setDebugMode(Boolean(debug));
+  });
+
+  bot.on('messagestr', (message) => {
+    handleAuthMessage(message);
+  });
+
+  bot.on('title', (text) => {
+    handleAuthMessage(text);
   });
 
   postStatus('botReady', { username });
@@ -102,13 +249,21 @@ function initBot() {
 
   bot.once('spawn', () => {
     postStatus('spawn', { username });
+    bot.utils?.equipWeapon?.(true)?.catch?.(() => {});
+
+    // Proactive AuthMe fallback if the server did not emit a prompt in chat/title yet
+    setTimeout(() => {
+      if (!authLoggedIn && !authAttempted) {
+        sendAuthCommand('login', `/login ${authPassword}`, 'Proactive AuthMe /login on spawn');
+      }
+    }, 1000);
 
     if (ffa) {
       setTimeout(() => {
         if (!bot.combat.inCombat) {
           startFfaMode(bot).catch(() => {});
         }
-      }, 1500);
+      }, 2800);
     }
 
     bot.on('death', () => {
@@ -119,6 +274,7 @@ function initBot() {
     });
 
     bot.on('respawn', () => {
+      bot.utils?.equipWeapon?.(true)?.catch?.(() => {});
       if (bot.targetSystem?.ffaPersistent) {
         setTimeout(() => {
           if (bot.targetSystem?.ffaPersistent && !bot.combat.inCombat) {
@@ -186,7 +342,7 @@ function initBot() {
       bot.commonsense.start();
       bot.combat.tick();
 
-      if (!bot.combat.inCombat && !bot.isEating && !bot.utils.isPotting) {
+      if (!bot.combat.inCombat && !bot.isEating && !bot.utils.isPotting && !bot.utils.isUsingItem()) {
         const totalVitality = bot.health + bot.food + bot.foodSaturation;
         if (totalVitality < 30) {
           bot.utils.eatGap();
@@ -195,6 +351,7 @@ function initBot() {
     });
 
     bot.on('forcedMove', () => {
+      bot.combat?.onForcedMove?.();
       if (bot.combat?.debugMode) {
         const p = bot.entity?.position;
         const posStr = p ? `${p.x.toFixed(2)},${p.y.toFixed(2)},${p.z.toFixed(2)}` : '?';
@@ -368,8 +525,13 @@ function initBot() {
 
   bot.on('error', (err) => {
     const message = err?.message || String(err);
-    console.error(`[${username}] Bot error:`, message);
-    postStatus('error', { error: message });
+    const transient = isTransientNetworkError(message);
+    if (transient) {
+      console.warn(`[${username}] Transient connection error:`, message);
+    } else {
+      console.error(`[${username}] Bot error:`, message);
+    }
+    postStatus('error', { error: message, transient });
   });
 }
 
