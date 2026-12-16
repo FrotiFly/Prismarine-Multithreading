@@ -12,14 +12,14 @@ const SPAWN_DELAY = Math.max(0, Number(config.Optimizations?.SpawnDelay) || 5000
 
 const LOG_DIR = path.join(__dirname, 'logs');
 const DEBUG_LOG_FILE = path.join(LOG_DIR, 'debug.log');
-const MAX_LOG_BYTES = 1500 * 1024;
-const MAX_MEMORY_LOGS = 600;
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+const MAX_MEMORY_LOGS = 3000;
 const recentDebugLogs = [];
 
 try {
   fs.mkdirSync(LOG_DIR, { recursive: true });
   if (fs.existsSync(DEBUG_LOG_FILE) && fs.statSync(DEBUG_LOG_FILE).size > MAX_LOG_BYTES) {
-    const existing = fs.readFileSync(DEBUG_LOG_FILE, 'utf8').split('\n').slice(-400).join('\n');
+    const existing = fs.readFileSync(DEBUG_LOG_FILE, 'utf8').split('\n').slice(-2500).join('\n');
     fs.writeFileSync(DEBUG_LOG_FILE, existing + '\n', 'utf8');
   }
   fs.appendFileSync(
@@ -40,7 +40,7 @@ function appendDebugLog(line) {
   }
   try {
     if (fs.existsSync(DEBUG_LOG_FILE) && fs.statSync(DEBUG_LOG_FILE).size > MAX_LOG_BYTES) {
-      const tail = recentDebugLogs.slice(-300).join('\n') + '\n';
+      const tail = recentDebugLogs.slice(-2500).join('\n') + '\n';
       fs.writeFileSync(DEBUG_LOG_FILE, tail, 'utf8');
     } else {
       fs.appendFileSync(DEBUG_LOG_FILE, formatted + '\n', 'utf8');
@@ -372,7 +372,7 @@ class MCBot {
 }
 
 async function spawnBots() {
-  const prefix = config.bots?.Username || 'jn';
+  const prefix = config.bots?.Username || 'gnn';
   for (let i = 0; i < NUM_BOTS; i++) {
     if (isShuttingDown) break;
     const username = `${prefix}${i + 1}`;

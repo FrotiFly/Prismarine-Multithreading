@@ -45,6 +45,9 @@ process.on('unhandledRejection', (err) => {
 });
 
 async function startFfaMode(bot) {
+  try {
+    await bot.armorManager?.equipAll?.();
+  } catch (_) {}
   await bot.utils.equipShield();
   await bot.utils.readyUp();
   await bot.utils.eatGap();

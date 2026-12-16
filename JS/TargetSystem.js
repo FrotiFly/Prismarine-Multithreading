@@ -266,8 +266,10 @@ class TargetSystem {
       };
     }
 
+    const now = Date.now();
     const active = [];
     const closeAngles = [];
+    let recentAttackers = 0;
     let sumFromEnemiesX = 0;
     let sumFromEnemiesZ = 0;
 
@@ -280,7 +282,12 @@ class TargetSystem {
       if (dist > 14) continue;
 
       active.push({ username, entity, dist });
-      if (dist <= 4.5) {
+      const stat = this.stats.get(username);
+      const recentlyHitMe = stat && now - stat.lastHitMeAt < 2200 && dist <= 7.5;
+      if (recentlyHitMe) {
+        recentAttackers += 1;
+      }
+      if (dist <= 4.8 || recentlyHitMe) {
         closeAngles.push(Math.atan2(dz, dx));
         const inv = 1 / Math.max(0.5, dist);
         sumFromEnemiesX -= (dx / Math.max(0.01, dist)) * inv;
@@ -310,7 +317,7 @@ class TargetSystem {
     return {
       attackerCount: active.length,
       closeAttackerCount: closeAngles.length,
-      isOutnumbered: active.length >= 2,
+      isOutnumbered: closeAngles.length >= 2 || recentAttackers >= 2,
       isSurrounded,
       escapeVector,
       secondaryThreats: this.getSecondaryThreats(),
@@ -487,7 +494,8 @@ class TargetSystem {
 
       // 4. Continuity / hysteresis (avoid breaking an active combo unless flanked closely)
       if (username === this.currentTarget) {
-        score += comboStreak >= 1 && dist <= 3.3 ? 42 : 16;
+        const activeComboHold = comboStreak >= 1 && dist <= 3.2 && now - stat.lastHitByMeAt < 1200;
+        score += activeComboHold ? 65 : (comboStreak >= 1 && dist <= 3.3 ? 42 : 16);
         currentScore = score;
       }
 
