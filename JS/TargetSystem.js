@@ -1,3 +1,9 @@
+/**
+ * MANDATORY REFERENCE: `../sword gamesense.txt`
+ * Before changing target switching or engagement priorities here, reference
+ * `sword gamesense.txt` to align with Sword PvP state and disengage/neutral rules.
+ */
+
 class TargetSystem {
   /**
    * Multi-target tracking & damage-weighted 1vN outnumbered target selector.

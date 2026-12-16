@@ -1,3 +1,9 @@
+/**
+ * MANDATORY REFERENCE: `../sword gamesense.txt`
+ * Before modifying combat-adjacent healing, punish, or disengage timing here,
+ * always reference `sword gamesense.txt` to ensure alignment with Sword PvP gamesense.
+ */
+
 function normalizeAngle(rad) {
   let a = rad;
   while (a > Math.PI) a -= 2 * Math.PI;
@@ -72,6 +78,8 @@ class HealingEngine {
 
     // Gap Punish (Rule I: enemy gaps < 2.6m -> 3 crits -> 1 falling sprint hit -> own gap)
     this.gapPunishUntil = 0;
+    this.gapPunishStartedAt = 0;
+    this.gapPunishLastSeenEatingAt = 0;
     this.gapPunishCrits = 0;
     this.gapPunishNeedsSprint = false;
     this.gapPunishReadyToEatUntil = 0;
@@ -223,6 +231,8 @@ class HealingEngine {
     this.committedToGapUntil = 0;
     this.postGapCooldownUntil = 0;
     this.gapPunishUntil = 0;
+    this.gapPunishStartedAt = 0;
+    this.gapPunishLastSeenEatingAt = 0;
     this.gapPunishCrits = 0;
     this.gapPunishNeedsSprint = false;
     this.gapPunishReadyToEatUntil = 0;
@@ -357,9 +367,29 @@ class HealingEngine {
       : te.equipment?.[0]?.name || te.heldItem?.name || '';
 
     const isGap = using && (activeItemName.includes('golden_apple') || activeItemName.includes('potion'));
+    const isConsumable = using && Boolean(activeItemName) && (
+      isGap ||
+      activeItemName.includes('apple') ||
+      activeItemName.includes('cooked_') ||
+      activeItemName.includes('steak') ||
+      activeItemName.includes('porkchop') ||
+      activeItemName.includes('mutton') ||
+      activeItemName.includes('chicken') ||
+      activeItemName.includes('bread') ||
+      activeItemName.includes('carrot') ||
+      activeItemName.includes('potato') ||
+      activeItemName.includes('melon') ||
+      activeItemName.includes('berries') ||
+      activeItemName.includes('bottle') ||
+      activeItemName.includes('bucket') ||
+      activeItemName.includes('stew') ||
+      activeItemName.includes('soup') ||
+      activeItemName.includes('chorus_fruit') ||
+      activeItemName.includes('kelp')
+    );
     const isPotting = activeItemName.includes('splash_potion');
     return {
-      isEating: Boolean(isGap || (using && activeItemName !== 'shield' && activeItemName !== 'bow' && activeItemName !== 'crossbow')),
+      isEating: Boolean(isConsumable),
       isPotting: Boolean(isPotting),
     };
   }
@@ -1116,12 +1146,32 @@ class HealingEngine {
 
     // Rule I: Check Opponent Gapping Close (< 2.6m) -> Cancel healing desire and run Gap Punish
     if (enemyState.isEating && dist < 2.6 && !botInCobweb) {
+      this.gapPunishLastSeenEatingAt = now;
       if (now >= this.gapPunishUntil && now >= this.gapPunishReadyToEatUntil) {
+        this.gapPunishStartedAt = now;
         this.gapPunishUntil = now + 2600;
         this.gapPunishCrits = 0;
         this.gapPunishNeedsSprint = true;
       }
-    } else if (!enemyState.isEating && now >= this.gapPunishUntil) {
+    } else if (now < this.gapPunishUntil) {
+      const enemyAttackedSinceGap =
+        this.gapPunishStartedAt > 0 &&
+        ((this.combat.lastHurtAt || 0) >= this.gapPunishStartedAt ||
+          (this.combat.ai?.lastTargetSwingAt || 0) >= this.gapPunishStartedAt);
+      const stoppedEatingTooLong =
+        !enemyState.isEating &&
+        this.gapPunishLastSeenEatingAt > 0 &&
+        now - this.gapPunishLastSeenEatingAt > 180;
+      if (enemyAttackedSinceGap || stoppedEatingTooLong || dist > 3.6 || botInCobweb) {
+        this.gapPunishUntil = 0;
+        this.gapPunishStartedAt = 0;
+        this.gapPunishLastSeenEatingAt = 0;
+        this.gapPunishCrits = 0;
+        this.gapPunishNeedsSprint = false;
+      }
+    } else if (!enemyState.isEating) {
+      this.gapPunishStartedAt = 0;
+      this.gapPunishLastSeenEatingAt = 0;
       this.gapPunishCrits = 0;
       this.gapPunishNeedsSprint = false;
     }
