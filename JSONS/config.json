@@ -1,12 +1,12 @@
 {
     "server": {
-      "host": "91.98.80.233",
-      "port": "25707"
+      "host": "91.98.147.128",
+      "port": "25965"
     },
     "bots": {
       "Username": "hnn",
       "Password": "BotPass1234",
-      "NumberOfBotsToSpawn": 5,
+      "NumberOfBotsToSpawn": 6,
       "Version": "1.21.11",
       "FFA": false,
       "Debug": true

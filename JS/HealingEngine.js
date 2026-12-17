@@ -4,15 +4,13 @@
  * always reference `sword gamesense.txt` to ensure alignment with Sword PvP gamesense.
  */
 
+const { Vec3 } = require('vec3');
+
 function normalizeAngle(rad) {
   let a = rad;
   while (a > Math.PI) a -= 2 * Math.PI;
   while (a < -Math.PI) a += 2 * Math.PI;
   return a;
-}
-
-function clamp(val, min, max) {
-  return Math.max(min, Math.min(max, val));
 }
 
 /**
@@ -35,7 +33,14 @@ class HealingEngine {
    *
    * Decoupled evaluation every 50ms physics tick:
    *  - DangerScore: controls Band 1-4 item selection, disengage vs pressure, & pacing
-   *  - LethalPopCheck: zero-tick Totem offhand controller (no Totem buffer inflation)
+   *  - LethalPopCheck: zero-tick Totem offhand controller (NO Totem buffer inflation)
+   *
+   * Explicit overrides:
+   *  - No Ender Pearls / Mending (clean stub hooks only)
+   *  - All turning / pitching routes through Combat.js's human smooth spring aim (no raw snaps)
+   *  - No fake gaps or Rule II fake-gap cancels
+   *  - Winning trades stay aggro instead of pulling out to eat (except true lethal emergencies)
+   *  - Saturation refills are strictly gated so the bot relies on melee instead of eating after 2 hits
    *
    * @param {import('mineflayer').Bot} bot
    * @param {import('./Combat').Combat} combat
@@ -50,18 +55,21 @@ class HealingEngine {
     this.lastObservedEffectiveHp = null;
     this.absorptionAmount = 0;
     this.playerAbsorptionMetaKey = this.resolveAbsorptionMetaKey();
+    this.regenEffectId = this.resolveEffectId('regeneration', [9, 10]);
+    this.strengthEffectId = this.resolveEffectId('strength', [4, 5]);
     this.detectedEnemyStrengthUntil = 0;
 
     // Shield & item cooldown trackers
     this.shieldCooldownUntil = 0;
     this.cobwebPlaceCooldownUntil = 0;
+    this.lastSlotSwitchTick = -10;
 
     // Server packet confirmation state (Rule III)
     this.serverFinishedUseAt = 0;
     this.serverMetadataStopAt = 0;
 
-    // Active Gap State Machine (Rules I, II, III, IV)
-    this.phase = 'IDLE'; // IDLE | DISENGAGING_GAP | EATING_GAP | POTTING | GAP_PUNISH
+    // Active Gap State Machine (Rules I, III, IV)
+    this.phase = 'IDLE'; // IDLE | EATING_GAP | POTTING
     this.eatHand = 'mainhand'; // 'mainhand' | 'offhand'
     this.eatStartedAt = 0;
     this.eatStartTick = 0;
@@ -71,12 +79,17 @@ class HealingEngine {
     this.eatRestoreSlot = -1;
     this.eatInitiatedUsing = false;
     this.lastGapEndedAt = 0;
-    this.postEatSwordSwapAt = 0;
+    this.lastSatGapAt = 0;
     this.postEatBufferUntil = 0;
     this.committedToGapUntil = 0;
+    this.committedToGapStartedAt = 0;
     this.postGapCooldownUntil = 0;
+    this.lastEscapeYaw = null;
+    this.eatEscapeYaw = null;
+    this.kbWaitActive = false;
+    this.kbBoostUntil = 0;
 
-    // Gap Punish (Rule I: enemy gaps < 2.6m -> 3 crits -> 1 falling sprint hit -> own gap)
+    // Gap Punish (Rule I: enemy gaps < 2.6m -> 3 crits -> 1 falling sprint hit -> own gap if hurt)
     this.gapPunishUntil = 0;
     this.gapPunishStartedAt = 0;
     this.gapPunishLastSeenEatingAt = 0;
@@ -92,11 +105,15 @@ class HealingEngine {
     this.potCooldownUntil = 0;
     this.potRestoreSlot = -1;
     this.potAwayYaw = 0;
-    this.potAimPitch = -1.22;
+    this.potAimPitch = -(70 * Math.PI / 180);
+    this.potBodyBlocked = false;
     this.potDoubleQueued = false;
     this.potThrowsDone = 0;
     this.potFollowWithGap = false;
     this.lastPotSentAt = 0;
+
+    // Smooth-aimed defensive cobweb placement state
+    this.pendingCobweb = null;
 
     // Offhand lock to avoid overlapping equips
     this.offhandEquipInFlight = false;
@@ -123,7 +140,13 @@ class HealingEngine {
       totemCount: 0,
       gapCount: 0,
       enemyHoldingAxe: false,
+      isWinningTrade: false,
       action: 'melee',
+      escapeYaw: null,
+      eatRunningAway: false,
+      wantPreDisengageHit: false,
+      waitingForKbDisengage: false,
+      kbBoostActive: false,
       wantsDisengage: false,
       forceFlyoutDisengage: false,
       allowCobwebPlace: false,
@@ -131,6 +154,9 @@ class HealingEngine {
       blocksCombatMovement: false,
       blocksCombatAim: false,
       wantPostEatFastAttack: false,
+      inGapPunish: false,
+      gapPunishNeedsCrits: false,
+      gapPunishNeedsSprintHit: false,
     };
 
     this.installPacketListeners();
@@ -145,6 +171,26 @@ class HealingEngine {
       if (altIdx !== -1) return altIdx;
     }
     return 17;
+  }
+
+  resolveEffectId(keyword, fallbackIds = []) {
+    const byName = this.bot?.registry?.effectsByName;
+    if (byName && typeof byName === 'object') {
+      for (const [name, entry] of Object.entries(byName)) {
+        if (name.toLowerCase() === keyword || name.toLowerCase().includes(keyword)) {
+          if (typeof entry?.id === 'number') return entry.id;
+        }
+      }
+    }
+    const effects = this.bot?.registry?.effects;
+    if (effects && typeof effects === 'object') {
+      for (const entry of Object.values(effects)) {
+        if (entry?.name && String(entry.name).toLowerCase().includes(keyword)) {
+          if (typeof entry.id === 'number') return entry.id;
+        }
+      }
+    }
+    return fallbackIds[0] ?? null;
   }
 
   installPacketListeners() {
@@ -200,15 +246,15 @@ class HealingEngine {
       }
     });
 
-    this.bot.on('health', () => {
+    this.bot.on?.('health', () => {
       this.sampleBotHealthDelta(Date.now());
     });
 
-    this.bot.on('death', () => {
+    this.bot.on?.('death', () => {
       this.reset();
     });
 
-    this.bot.on('respawn', () => {
+    this.bot.on?.('respawn', () => {
       this.reset();
     });
   }
@@ -223,30 +269,96 @@ class HealingEngine {
     this.serverMetadataStopAt = 0;
     this.phase = 'IDLE';
     this.potPhase = 'IDLE';
+    this.pendingCobweb = null;
     this.eatHand = 'mainhand';
     this.eatStartedAt = 0;
     this.eatStartTick = 0;
     this.eatInitiatedUsing = false;
     this.postEatBufferUntil = 0;
     this.committedToGapUntil = 0;
+    this.committedToGapStartedAt = 0;
     this.postGapCooldownUntil = 0;
+    this.lastSatGapAt = 0;
+    this.lastEscapeYaw = null;
+    this.eatEscapeYaw = null;
+    this.kbWaitActive = false;
+    this.kbBoostUntil = 0;
     this.gapPunishUntil = 0;
     this.gapPunishStartedAt = 0;
     this.gapPunishLastSeenEatingAt = 0;
     this.gapPunishCrits = 0;
     this.gapPunishNeedsSprint = false;
     this.gapPunishReadyToEatUntil = 0;
+    this.potBodyBlocked = false;
     this.potDoubleQueued = false;
     this.potFollowWithGap = false;
     this.potThrowsDone = 0;
     if (this.bot?.utils) {
-      this.bot.utils.setEatingState(false);
+      this.bot.utils.setEatingState?.(false);
       this.bot.utils.isPotting = false;
     }
   }
 
+  notifyBotHurt(now = Date.now()) {
+    if (this.kbWaitActive || (this.committedToGapUntil > now && this.phase === 'IDLE')) {
+      this.kbWaitActive = false;
+      this.kbBoostUntil = Math.max(this.kbBoostUntil, now + 480);
+      if (this.getBestGapItem()) {
+        this.committedToGapStartedAt = now;
+        this.committedToGapUntil = Math.max(this.committedToGapUntil, now + 2600);
+      }
+      if (this.combat?.ai) {
+        this.combat.ai.flyoutUntil = 0;
+      }
+      this.combat?.debugLog?.('HEAL', 'KB_BOOST_DISENGAGE_TRIGGERED');
+    }
+  }
+
+  shouldSuppressJumpReset(now = Date.now()) {
+    return Boolean(
+      this.kbWaitActive ||
+      now < this.kbBoostUntil ||
+      now < this.committedToGapUntil ||
+      this.phase === 'EATING_GAP' ||
+      this.potPhase !== 'IDLE' ||
+      this.metrics?.wantsDisengage
+    );
+  }
+
+  /**
+   * Routes all healing head rotation through Combat.js's spring-inertia aiming module.
+   * Never performs raw instant snaps.
+   */
+  stepAim(targetYaw, targetPitch, opts = {}) {
+    if (typeof this.combat?.stepSmoothAim === 'function') {
+      return this.combat.stepSmoothAim(targetYaw, targetPitch, opts);
+    }
+    const curYaw = typeof this.bot.entity?.yaw === 'number' ? this.bot.entity.yaw : 0;
+    const curPitch = typeof this.bot.entity?.pitch === 'number' ? this.bot.entity.pitch : 0;
+    return {
+      yawErr: Math.abs(normalizeAngle(targetYaw - curYaw)),
+      pitchErr: Math.abs(targetPitch - curPitch),
+      aligned: true,
+    };
+  }
+
+  selectHotbarSlot(quickIdx) {
+    if (quickIdx < 0 || quickIdx > 8 || typeof this.bot?.setQuickBarSlot !== 'function') return false;
+    if (this.bot.quickBarSlot !== quickIdx) {
+      this.bot.setQuickBarSlot(quickIdx);
+      const tick = this.combat?.tickCount ?? 0;
+      this.lastSlotSwitchTick = tick;
+      if (this.combat) {
+        this.combat.lastSwapResetAt = Date.now();
+        this.combat.lastCooldownResetTick = tick;
+      }
+    }
+    return true;
+  }
+
   isBotUsingItem() {
     return Boolean(
+      this.bot?.utils?.isUsingItem?.() ||
       this.bot?.spectra?.state?.using ||
       this.bot?.usingHeldItem ||
       this.bot?.isUsingHeldItem
@@ -274,7 +386,7 @@ class HealingEngine {
     const delta = this.lastObservedEffectiveHp - curEff;
     if (delta > 0.05 && delta < 30) {
       this.recentDamageEvents.push({ at: now, dmg: delta });
-      // Detect likely Strength II if a single melee blow hits hard
+      // Detect likely Strength II if a single blow hits hard
       if (delta >= 6.5) {
         this.detectedEnemyStrengthUntil = Math.max(this.detectedEnemyStrengthUntil, now + 30000);
       }
@@ -320,40 +432,55 @@ class HealingEngine {
     };
   }
 
+  findEntityEffect(entity, keyword, primaryId, fallbackIds = []) {
+    const effects = entity?.effects;
+    if (!effects || typeof effects !== 'object') return null;
+
+    if (primaryId !== null && effects[primaryId]) {
+      const reg = this.bot?.registry?.effects?.[primaryId];
+      if (!reg || String(reg.name).toLowerCase().includes(keyword)) {
+        return effects[primaryId];
+      }
+    }
+
+    for (const entry of Object.values(effects)) {
+      if (!entry) continue;
+      const regName = this.bot?.registry?.effects?.[entry.id]?.name || entry.name || '';
+      if (regName && String(regName).toLowerCase().includes(keyword)) {
+        return entry;
+      }
+    }
+
+    for (const id of fallbackIds) {
+      if (effects[id]) {
+        const reg = this.bot?.registry?.effects?.[id];
+        if (!reg || String(reg.name).toLowerCase().includes(keyword)) {
+          return effects[id];
+        }
+      }
+    }
+    return null;
+  }
+
   getRegenIIBonus() {
-    const effects = this.bot?.entity?.effects;
-    if (!effects) return 0;
-
-    // 1.20.2+ Regeneration ID is 9, legacy is 10
-    const regenEffect =
-      effects[9] ||
-      effects[10] ||
-      Object.values(effects).find((e) => {
-        const reg = this.bot?.registry?.effects?.[e?.id];
-        return reg && String(reg.name).toLowerCase().includes('regeneration');
-      });
-
+    const regenEffect = this.findEntityEffect(this.bot?.entity, 'regeneration', this.regenEffectId, [10, 9]);
     if (!regenEffect) return 0;
     const amplifier = Number(regenEffect.amplifier ?? 0);
     const durationTicks = Number(regenEffect.duration ?? 0);
     // Regeneration II = amplifier >= 1, remaining duration > 3.0s (> 60 ticks)
-    if (amplifier >= 1 && durationTicks > 60) {
-      return 4.0;
-    }
-    return 0;
+    return amplifier >= 1 && durationTicks > 60 ? 4.0 : 0.0;
   }
 
-  hasActiveStrengthOrPotKit(ctx) {
-    // Only count observed Strength damage spikes from the opponent (never inflate enemy burst just because we carry pots)
-    return Boolean(ctx.now < this.detectedEnemyStrengthUntil);
+  hasEnemyStrengthII(ctx, now) {
+    const strEffect = this.findEntityEffect(ctx.targetEntity, 'strength', this.strengthEffectId, [5, 4]);
+    if (strEffect && Number(strEffect.amplifier ?? 0) >= 1 && Number(strEffect.duration ?? 0) > 0) {
+      return true;
+    }
+    return now < this.detectedEnemyStrengthUntil;
   }
 
   getEnemyHeldName(targetEntity) {
-    return (
-      targetEntity?.equipment?.[0]?.name ||
-      targetEntity?.heldItem?.name ||
-      ''
-    );
+    return targetEntity?.equipment?.[0]?.name || targetEntity?.heldItem?.name || '';
   }
 
   getEnemyEatingOrPottingState(ctx) {
@@ -367,26 +494,27 @@ class HealingEngine {
       : te.equipment?.[0]?.name || te.heldItem?.name || '';
 
     const isGap = using && (activeItemName.includes('golden_apple') || activeItemName.includes('potion'));
-    const isConsumable = using && Boolean(activeItemName) && (
-      isGap ||
-      activeItemName.includes('apple') ||
-      activeItemName.includes('cooked_') ||
-      activeItemName.includes('steak') ||
-      activeItemName.includes('porkchop') ||
-      activeItemName.includes('mutton') ||
-      activeItemName.includes('chicken') ||
-      activeItemName.includes('bread') ||
-      activeItemName.includes('carrot') ||
-      activeItemName.includes('potato') ||
-      activeItemName.includes('melon') ||
-      activeItemName.includes('berries') ||
-      activeItemName.includes('bottle') ||
-      activeItemName.includes('bucket') ||
-      activeItemName.includes('stew') ||
-      activeItemName.includes('soup') ||
-      activeItemName.includes('chorus_fruit') ||
-      activeItemName.includes('kelp')
-    );
+    const isConsumable =
+      using &&
+      Boolean(activeItemName) &&
+      (isGap ||
+        activeItemName.includes('apple') ||
+        activeItemName.includes('cooked_') ||
+        activeItemName.includes('steak') ||
+        activeItemName.includes('porkchop') ||
+        activeItemName.includes('mutton') ||
+        activeItemName.includes('chicken') ||
+        activeItemName.includes('bread') ||
+        activeItemName.includes('carrot') ||
+        activeItemName.includes('potato') ||
+        activeItemName.includes('melon') ||
+        activeItemName.includes('berries') ||
+        activeItemName.includes('bottle') ||
+        activeItemName.includes('bucket') ||
+        activeItemName.includes('stew') ||
+        activeItemName.includes('soup') ||
+        activeItemName.includes('chorus_fruit') ||
+        activeItemName.includes('kelp'));
     const isPotting = activeItemName.includes('splash_potion');
     return {
       isEating: Boolean(isConsumable),
@@ -398,12 +526,15 @@ class HealingEngine {
     const items = this.bot?.inventory?.items?.() || [];
     const offHand = this.bot?.inventory?.slots?.[45] || null;
 
-    let totemCount = offHand?.name?.includes('totem') ? 1 : 0;
-    let gapCount = offHand?.name?.includes('golden_apple') ? (offHand.count || 1) : 0;
+    let totemCount = offHand?.name?.includes('totem') ? (offHand.count || 1) : 0;
+    let gapCount =
+      offHand?.name === 'golden_apple' || offHand?.name === 'enchanted_golden_apple'
+        ? (offHand.count || 1)
+        : 0;
     const splashPots = this.bot?.utils?.getSplashHealingPotions?.() || [];
 
     for (const item of items) {
-      if (!item?.name) continue;
+      if (!item?.name || item.slot === 45) continue;
       if (item.name.includes('totem')) {
         totemCount += item.count || 1;
       } else if (item.name === 'golden_apple' || item.name === 'enchanted_golden_apple') {
@@ -428,10 +559,8 @@ class HealingEngine {
 
   equipSwordFast() {
     const swordSlot = this.getBestSwordSlot();
-    if (swordSlot !== -1 && typeof this.bot.setQuickBarSlot === 'function') {
-      if (this.bot.quickBarSlot !== swordSlot) {
-        this.bot.setQuickBarSlot(swordSlot);
-      }
+    if (swordSlot !== -1) {
+      this.selectHotbarSlot(swordSlot);
       return true;
     }
     this.bot?.utils?.equipWeapon?.(true)?.catch?.(() => {});
@@ -465,52 +594,98 @@ class HealingEngine {
 
     if (itemNameTarget === 'totem') {
       if (offHand?.name?.includes('totem')) return;
-      const totem = this.bot.inventory?.items?.().find((i) => i.name?.includes('totem'));
+      const totem = this.bot.inventory?.items?.().find((i) => i.slot !== 45 && i.name?.includes('totem'));
       if (!totem) return;
       this.offhandEquipInFlight = true;
       this.lastOffhandActionAt = now;
-      this.bot.equip(totem, 'off-hand').catch(() => {}).finally(() => {
-        this.offhandEquipInFlight = false;
-      });
+      Promise.resolve(this.bot.equip(totem, 'off-hand'))
+        .catch(() => {})
+        .finally(() => {
+          this.offhandEquipInFlight = false;
+        });
     } else if (itemNameTarget === 'shield') {
       if (offHand?.name === 'shield') return;
-      const shield = this.bot.inventory?.items?.().find((i) => i.name === 'shield');
+      const shield = this.bot.inventory?.items?.().find((i) => i.slot !== 45 && i.name === 'shield');
       if (!shield) return;
       this.offhandEquipInFlight = true;
       this.lastOffhandActionAt = now;
-      this.bot.equip(shield, 'off-hand').catch(() => {}).finally(() => {
-        this.offhandEquipInFlight = false;
-      });
+      Promise.resolve(this.bot.equip(shield, 'off-hand'))
+        .catch(() => {})
+        .finally(() => {
+          this.offhandEquipInFlight = false;
+        });
     }
+  }
+
+  evaluateWinningTrade(ctx, hp, absorption, recentPressure, dist, enemyState) {
+    const hitsTaken = this.combat?.consecutiveHitsTaken || 0;
+    if (hitsTaken >= 2 || recentPressure >= 11.0) return false;
+
+    const hitsLanded = this.combat?.consecutiveHitsLanded || 0;
+    const tradeBal = this.combat?.recentTradeBalance || 0;
+    const tgtHp = typeof ctx.effectiveTargetHp === 'number' ? ctx.effectiveTargetHp : 20;
+    const hpLead = hp + absorption - tgtHp;
+
+    const strongCombo = hitsLanded >= 2 || Boolean(ctx.holdingCombo);
+    const activeLead = hitsLanded >= 1 && (tradeBal >= 1 || hpLead >= 1.5 || Boolean(ctx.targetAirborne));
+    const finishable = Boolean(ctx.targetLowHp) && dist <= 4.2 && hp > tgtHp - 2.0;
+    const clearAdvantage =
+      Boolean(ctx.winningTrade) && hitsTaken === 0 && (hpLead >= 2.0 || tradeBal >= 2) && recentPressure < 7.0;
+    const punishingVulnerable =
+      (enemyState.isEating && dist < 2.6) || (Boolean(ctx.targetFacingAway) && dist < 3.4 && hitsLanded >= 1);
+
+    return Boolean(strongCombo || activeLead || finishable || clearAdvantage || punishingVulnerable);
   }
 
   /**
    * Begin Server-Confirmed Zero-Tick Fast-Gapping (Rule III).
    * Supports both offhand (slot 45, zero mainhand swap) and mainhand/hotbar gapples.
    */
-  beginFastGapple(ctx) {
+  beginFastGapple(ctx, opts = {}) {
     if (this.phase === 'EATING_GAP') return true;
     const gap = this.getBestGapItem();
     if (!gap) return false;
 
     const now = ctx?.now || Date.now();
+    const wasDisengaging = this.committedToGapUntil > 0;
     this.committedToGapUntil = 0;
+    this.committedToGapStartedAt = 0;
+    this.kbWaitActive = false;
+    this.kbBoostUntil = 0;
+    this.pendingCobweb = null;
 
-    // Offhand Gap (slot 45): eat directly via activateItem(true) without swapping sword out of mainhand!
+    if (typeof opts.escapeYaw === 'number' && Number.isFinite(opts.escapeYaw)) {
+      this.eatEscapeYaw = opts.escapeYaw;
+    } else if (opts.keepEscapeYaw || wasDisengaging) {
+      this.eatEscapeYaw =
+        typeof this.lastEscapeYaw === 'number' && Number.isFinite(this.lastEscapeYaw)
+          ? this.lastEscapeYaw
+          : (ctx?.botPos && ctx?.targetPos ? this.computeBestEscapeYaw(ctx) : null);
+    } else if (ctx?.botPos && ctx?.targetPos) {
+      const awayYaw = this.computeBestEscapeYaw(ctx);
+      const curYaw = this.combat?.aimInitialized
+        ? this.combat.aimYaw
+        : (typeof this.bot.entity?.yaw === 'number' ? this.bot.entity.yaw : 0);
+      this.eatEscapeYaw = Math.abs(normalizeAngle(awayYaw - curYaw)) < 1.35 ? awayYaw : null;
+    } else {
+      this.eatEscapeYaw = null;
+    }
+
+    this.eatStartAbsorption = this.getBotAbsorption();
+    this.eatStartedAt = now;
+    this.eatStartTick = this.combat?.tickCount ?? 0;
+    this.eatInitiatedUsing = false;
+    this.serverFinishedUseAt = 0;
+    this.serverMetadataStopAt = 0;
+
     if (gap.slot === 45 || this.bot?.inventory?.slots?.[45] === gap) {
       this.eatHand = 'offhand';
       this.eatSlotIndex = 45;
       this.eatStartGapCount = gap.count || 1;
-      this.eatStartAbsorption = this.getBotAbsorption();
-      this.eatStartedAt = now;
-      this.eatStartTick = this.combat.tickCount;
-      this.eatInitiatedUsing = false;
-      this.serverFinishedUseAt = 0;
-      this.serverMetadataStopAt = 0;
       this.phase = 'EATING_GAP';
       this.bot.utils?.setEatingState?.(true);
       this.bot.activateItem(true);
-      this.combat.debugLog('HEAL', `GAP_START (offhand, danger=${this.metrics.dangerScore.toFixed(2)})`);
+      this.combat?.debugLog?.('HEAL', `GAP_START (offhand, danger=${this.metrics.dangerScore.toFixed(2)})`);
       return true;
     }
 
@@ -519,37 +694,26 @@ class HealingEngine {
 
     if (gap.slot >= 36 && gap.slot <= 44 && typeof this.bot.setQuickBarSlot === 'function') {
       const quickIdx = gap.slot - 36;
-      if (this.bot.quickBarSlot !== quickIdx) {
-        this.bot.setQuickBarSlot(quickIdx);
-      }
+      const switched = this.bot.quickBarSlot !== quickIdx;
+      this.selectHotbarSlot(quickIdx);
       this.eatSlotIndex = gap.slot;
       this.eatStartGapCount = gap.count || 1;
-      this.eatStartAbsorption = this.getBotAbsorption();
-      this.eatStartedAt = now;
-      this.eatStartTick = this.combat.tickCount;
-      this.eatInitiatedUsing = false;
-      this.serverFinishedUseAt = 0;
-      this.serverMetadataStopAt = 0;
       this.phase = 'EATING_GAP';
       this.bot.utils?.setEatingState?.(true);
-      this.bot.activateItem(false);
-      this.combat.debugLog('HEAL', `GAP_START (hotbar slot=${quickIdx}, danger=${this.metrics.dangerScore.toFixed(2)})`);
+      if (!switched) {
+        this.bot.activateItem(false);
+      }
+      this.combat?.debugLog?.('HEAL', `GAP_START (hotbar slot=${quickIdx}, danger=${this.metrics.dangerScore.toFixed(2)})`);
       return true;
     }
 
-    // Main inventory fallback: equip to hand, then next tick activate
+    // Main inventory fallback: equip to hand, then activate
     this.phase = 'EATING_GAP';
-    this.eatStartedAt = now;
-    this.eatStartTick = this.combat.tickCount;
-    this.eatStartAbsorption = this.getBotAbsorption();
     this.eatSlotIndex = -1;
     this.eatStartGapCount = gap.count || 1;
-    this.eatInitiatedUsing = false;
-    this.serverFinishedUseAt = 0;
-    this.serverMetadataStopAt = 0;
     this.bot.utils?.setEatingState?.(true);
 
-    this.bot.equip(gap, 'hand')
+    Promise.resolve(this.bot.equip(gap, 'hand'))
       .then(() => {
         if (this.phase === 'EATING_GAP') {
           const heldSlot = typeof this.bot.quickBarSlot === 'number' ? 36 + this.bot.quickBarSlot : -1;
@@ -575,20 +739,25 @@ class HealingEngine {
           this.bot.deactivateItem();
         }
       } catch (_) {}
-      this.combat.debugLog('HEAL', `GAP_CANCEL (${reason}, elapsed=${Date.now() - this.eatStartedAt}ms)`);
+      this.combat?.debugLog?.('HEAL', `GAP_CANCEL (${reason}, elapsed=${Date.now() - this.eatStartedAt}ms)`);
     }
     this.phase = 'IDLE';
     this.eatHand = 'mainhand';
     this.committedToGapUntil = 0;
+    this.committedToGapStartedAt = 0;
+    this.eatEscapeYaw = null;
+    this.lastEscapeYaw = null;
+    this.kbWaitActive = false;
+    this.kbBoostUntil = 0;
     this.bot.utils?.setEatingState?.(false);
     if (!wasOffhand) {
       this.equipSwordFast();
     }
   }
 
-  completeGapZeroTick() {
+  completeGapZeroTick(now = Date.now()) {
     const wasOffhand = this.eatHand === 'offhand';
-    this.combat.debugLog('HEAL', `GAP_COMPLETE_ZERO_TICK (${wasOffhand ? 'offhand' : 'mainhand'}, elapsed=${Date.now() - this.eatStartedAt}ms)`);
+    this.combat?.debugLog?.('HEAL', `GAP_COMPLETE_ZERO_TICK (${wasOffhand ? 'offhand' : 'mainhand'}, elapsed=${now - this.eatStartedAt}ms)`);
     try {
       if (this.isBotUsingItem()) {
         this.bot.deactivateItem();
@@ -597,80 +766,133 @@ class HealingEngine {
     this.phase = 'IDLE';
     this.eatHand = 'mainhand';
     this.committedToGapUntil = 0;
-    this.lastGapEndedAt = Date.now();
-    this.postGapCooldownUntil = this.lastGapEndedAt + 900;
+    this.committedToGapStartedAt = 0;
+    this.eatEscapeYaw = null;
+    this.lastEscapeYaw = null;
+    this.kbWaitActive = false;
+    this.kbBoostUntil = 0;
+    this.lastGapEndedAt = now;
+    this.postGapCooldownUntil = now + 2200;
     this.bot.utils?.setEatingState?.(false);
     if (!wasOffhand) {
       this.equipSwordFast();
     }
 
     // Buffer W + Sprint + Attack on THIS SAME physics tick (Rule III)
-    this.postEatBufferUntil = Date.now() + 180;
-    this.bot.setControlState('back', false);
-    this.bot.setControlState('forward', true);
-    this.combat.setSprintState(true);
+    this.postEatBufferUntil = now + 180;
+    this.bot.setControlState?.('back', false);
+    this.bot.setControlState?.('forward', true);
+    this.combat?.setSprintState?.(true);
   }
 
   /**
    * Band 4 Velocity-Vectored Splash Pot (non-blocking tick-synced state machine).
+   * Uses Combat.js smooth spring aim to turn 180° away / pitch down instead of instant snaps.
    */
   startVectoredSplashPot(ctx, { bodyBlocked = false, doublePot = false, followWithGap = false } = {}) {
-    const now = ctx.now;
+    const now = ctx?.now || Date.now();
     if (this.potPhase !== 'IDLE' || now < this.potCooldownUntil) return true;
 
     const pots = this.bot?.utils?.getSplashHealingPotions?.() || [];
     if (pots.length === 0) return false;
 
     const pot = pots[0];
+    this.pendingCobweb = null;
+    this.kbWaitActive = false;
+    this.kbBoostUntil = 0;
     this.potRestoreSlot = typeof this.bot.quickBarSlot === 'number' ? this.bot.quickBarSlot : 0;
     this.potStartedAt = now;
+    this.potBodyBlocked = Boolean(bodyBlocked);
     this.potDoubleQueued = Boolean(doublePot && pots.length >= 2);
     this.potThrowsDone = 0;
     this.potFollowWithGap = Boolean(followWithGap);
 
-    if (bodyBlocked) {
-      // Case 2: HP <= 4.0 and enemy < 2.2m -> throw straight down (Minecraft pitch 90 deg = -PI/2) immediately!
-      const curYaw = typeof this.bot.entity?.yaw === 'number' ? this.bot.entity.yaw : 0;
+    if (this.potBodyBlocked) {
+      // Case 2: HP <= 4.0 and enemy < 2.2m (or cobwebbed) -> smoothly flick straight down (~90 deg)
+      const curYaw = this.combat?.aimInitialized
+        ? this.combat.aimYaw
+        : (typeof this.bot.entity?.yaw === 'number' ? this.bot.entity.yaw : 0);
       this.potAwayYaw = curYaw;
-      this.potAimPitch = -Math.PI / 2;
-      this.potThrowAt = now; // throw immediately after equip
-      this.potPhase = 'THROWING';
+      this.potAimPitch = -1.56;
+      this.potThrowAt = now + 45;
+      this.potPhase = 'TURN_JUMP';
     } else {
-      // Case 1: Sprint-Jump away (180 deg yaw turn) + aim pitch ~65-75 deg down ahead of sprint vector
-      const awayYaw = this.computeBestEscapeYaw(ctx);
-      this.potAwayYaw = awayYaw;
+      // Case 1: Smooth 180 deg turn away + aim pitch ~70 deg down ahead of sprint vector (65-75 deg)
+      this.potAwayYaw = this.computeBestEscapeYaw(ctx);
+      this.lastEscapeYaw = this.potAwayYaw;
       this.potAimPitch = -(70 * Math.PI / 180);
-      this.potThrowAt = now + 50; // 1 tick for sprint-jump + 180 turn to register in SpectraPhysics
+      this.potThrowAt = now + 50;
       this.potPhase = 'TURN_JUMP';
     }
 
     this.phase = 'POTTING';
     if (this.bot.utils) this.bot.utils.isPotting = true;
 
-    if (pot.slot >= 36 && pot.slot <= 44 && typeof this.bot.setQuickBarSlot === 'function') {
-      this.bot.setQuickBarSlot(pot.slot - 36);
+    if (pot.slot >= 36 && pot.slot <= 44) {
+      this.selectHotbarSlot(pot.slot - 36);
     } else {
-      this.bot.equip(pot, 'hand').catch(() => {
-        this.finishPotSequence();
+      Promise.resolve(this.bot.equip(pot, 'hand')).catch(() => {
+        this.finishPotSequence(now);
       });
     }
 
-    this.combat.debugLog(
+    this.combat?.debugLog?.(
       'HEAL',
-      `POT_START (${bodyBlocked ? 'DOWN_90' : 'VECTORED_AWAY_70'}, pots=${pots.length}, danger=${this.metrics.dangerScore.toFixed(2)})`
+      `POT_START (${this.potBodyBlocked ? 'DOWN_90' : 'VECTORED_AWAY_70'}, pots=${pots.length}, danger=${this.metrics.dangerScore.toFixed(2)})`
     );
+
+    // Begin smooth turn immediately on the start tick
+    this.stepPotAimAndMovement(ctx);
     return true;
   }
 
+  stepPotAimAndMovement(ctx) {
+    if (this.potBodyBlocked) {
+      return this.stepAim(this.potAwayYaw, this.potAimPitch, {
+        urgency: 'critical',
+        maxPitch: 1.565,
+        yawTol: 0.45,
+        pitchTol: 0.16,
+      });
+    }
+
+    const aim = this.stepAim(this.potAwayYaw, this.potAimPitch, {
+      urgency: 'high',
+      maxPitch: 1.54,
+      yawTol: 0.24,
+      pitchTol: 0.18,
+    });
+
+    this.bot.setControlState?.('left', false);
+    this.bot.setControlState?.('right', false);
+    this.bot.setControlState?.('sneak', false);
+
+    if (aim.yawErr <= 1.25) {
+      // Aligned away from enemy -> sprint-jump forward into the splash trajectory
+      this.bot.setControlState?.('back', false);
+      this.bot.setControlState?.('forward', true);
+      this.combat?.setSprintState?.(true);
+      this.bot.setControlState?.('jump', Boolean(ctx.botOnGround || ctx.botInWater));
+    } else {
+      // Still rotating away -> backpedal instead of sprinting into the enemy mid-turn
+      this.bot.setControlState?.('forward', false);
+      this.combat?.setSprintState?.(false);
+      this.bot.setControlState?.('back', !ctx.backWallBlocked);
+      this.bot.setControlState?.('jump', Boolean(ctx.botInWater));
+    }
+
+    return aim;
+  }
+
   computeBestEscapeYaw(ctx) {
-    const botPos = ctx.botPos;
-    const tgtPos = ctx.targetPos;
+    const botPos = ctx?.botPos;
+    const tgtPos = ctx?.targetPos;
     if (!botPos || !tgtPos) {
       return typeof this.bot.entity?.yaw === 'number' ? this.bot.entity.yaw : 0;
     }
     const baseAwayYaw = Math.atan2(-(botPos.x - tgtPos.x), -(botPos.z - tgtPos.z));
-    // Check straight away vs +/- 35 deg to avoid backing straight into a wall
-    if (!this.combat.probeDirection) return baseAwayYaw;
+    if (!this.combat?.probeDirection) return baseAwayYaw;
+
     let bestYaw = baseAwayYaw;
     let bestScore = -Infinity;
     for (const offset of [0, 0.55, -0.55, 1.05, -1.05]) {
@@ -688,34 +910,23 @@ class HealingEngine {
     return bestYaw;
   }
 
-  stepPotStateMachine(ctx) {
+  stepPotStateMachine(ctx, dangerScore = 0, tCrit = 1.0) {
     if (this.potPhase === 'IDLE') return false;
-    const now = ctx.now;
+    const now = ctx.now || Date.now();
+    const curTick = this.combat?.tickCount ?? 0;
 
     // Safety timeout
-    if (now - this.potStartedAt > 1100) {
-      this.finishPotSequence();
+    if (now - this.potStartedAt > 1250) {
+      this.finishPotSequence(now);
       return false;
     }
 
-    const bodyBlocked = this.potAimPitch < -1.5;
-
-    // Movement & Aim while potting
-    if (!bodyBlocked) {
-      this.bot.setControlState('back', false);
-      this.bot.setControlState('left', false);
-      this.bot.setControlState('right', false);
-      this.bot.setControlState('sneak', false);
-      this.bot.setControlState('forward', true);
-      this.combat.setSprintState(true);
-      this.bot.setControlState('jump', Boolean(ctx.botOnGround || ctx.botInWater));
-      this.bot.look(this.potAwayYaw, this.potAimPitch, true);
-    } else {
-      this.bot.look(this.potAwayYaw, -Math.PI / 2, true);
-    }
+    const aim = this.stepPotAimAndMovement(ctx);
 
     if (this.potPhase === 'TURN_JUMP') {
-      if (now >= this.potThrowAt) {
+      const alignTimeoutMs = this.potBodyBlocked ? 220 : 380;
+      const aimReady = aim.aligned || now - this.potStartedAt >= alignTimeoutMs;
+      if (now >= this.potThrowAt && aimReady) {
         this.potPhase = 'THROWING';
       } else {
         return true;
@@ -727,17 +938,20 @@ class HealingEngine {
       const heldName = this.bot.heldItem?.name || '';
       if (!heldName.includes('splash_potion')) {
         if (pots.length === 0) {
-          this.finishPotSequence();
+          this.finishPotSequence(now);
           return false;
         }
         const pot = pots[0];
-        if (pot.slot >= 36 && pot.slot <= 44 && typeof this.bot.setQuickBarSlot === 'function') {
-          this.bot.setQuickBarSlot(pot.slot - 36);
-          // Wait 1 tick for SpectraPhysics held_item_slot sync before firing use_item
-          if (now - this.potStartedAt < 45) return true;
-        } else {
-          return true;
+        if (pot.slot >= 36 && pot.slot <= 44) {
+          this.selectHotbarSlot(pot.slot - 36);
+          return true; // Wait 1 tick for spectra-physics held_item_slot flush
         }
+        return true;
+      }
+
+      // Wait 1 tick after a slot change so spectra-physics flushes held_item_slot before use_item
+      if (curTick <= this.lastSlotSwitchTick) {
+        return true;
       }
 
       if (now - this.lastPotSentAt >= 110) {
@@ -745,9 +959,12 @@ class HealingEngine {
         this.bot.activateItem(false);
         this.bot.deactivateItem();
         this.potThrowsDone += 1;
-        this.combat.debugLog('HEAL', `POT_THROWN #${this.potThrowsDone} (hp=${(this.bot.health ?? 20).toFixed(1)})`);
+        const hp = typeof this.bot.health === 'number' ? this.bot.health : 20;
+        this.combat?.debugLog?.('HEAL', `POT_THROWN #${this.potThrowsDone} (hp=${hp.toFixed(1)})`);
 
-        if (this.potDoubleQueued && this.potThrowsDone < 2 && pots.length >= 2) {
+        const stillCritical = dangerScore >= tCrit || hp <= 7.5;
+        const shouldThrowSecond = !this.potFollowWithGap && (this.potDoubleQueued || stillCritical);
+        if (shouldThrowSecond && this.potThrowsDone < 2 && pots.length >= 2) {
           this.potPhase = 'TURN_JUMP';
           this.potThrowAt = now + 150; // Wait 3 ticks so sprint-jump carries forward into 2nd pot throw
           return true;
@@ -760,7 +977,7 @@ class HealingEngine {
 
     if (this.potPhase === 'RESTORE') {
       if (now >= this.potRestoreAt) {
-        this.finishPotSequence();
+        this.finishPotSequence(now);
         return false;
       }
       return true;
@@ -769,32 +986,120 @@ class HealingEngine {
     return true;
   }
 
-  finishPotSequence() {
+  finishPotSequence(now = Date.now()) {
     const shouldFollowGap = this.potFollowWithGap;
+    const wasBodyBlocked = this.potBodyBlocked;
+    const awayYaw = this.potAwayYaw;
     this.potPhase = 'IDLE';
+    this.potBodyBlocked = false;
     this.potDoubleQueued = false;
     this.potFollowWithGap = false;
-    this.potCooldownUntil = Date.now() + 260;
+    this.potCooldownUntil = now + 260;
     if (this.bot.utils) this.bot.utils.isPotting = false;
     if (this.phase === 'POTTING') this.phase = 'IDLE';
     this.equipSwordFast();
-    this.combat.aimInitialized = false; // Snap yaw cleanly back toward opponent next tick
+    // Do NOT reset combat.aimInitialized here — let Combat.updateAim smoothly spring-track back to opponent
 
     if (shouldFollowGap && this.getBestGapItem()) {
-      this.beginFastGapple({ now: Date.now() });
+      this.beginFastGapple(
+        { now },
+        !wasBodyBlocked ? { keepEscapeYaw: true, escapeYaw: awayYaw } : {}
+      );
     }
   }
 
-  recordBotCombatHit(wasCrit) {
-    if (Date.now() < this.gapPunishUntil) {
+  recordBotCombatHit(wasCrit, now = Date.now()) {
+    if (now < this.gapPunishUntil) {
       if (wasCrit) {
         this.gapPunishCrits += 1;
       } else if (this.gapPunishCrits >= 3 && this.gapPunishNeedsSprint) {
         this.gapPunishNeedsSprint = false;
         this.gapPunishUntil = 0;
-        this.gapPunishReadyToEatUntil = Date.now() + 1800;
+        this.gapPunishReadyToEatUntil = now + 1800;
       }
     }
+  }
+
+  tryPlaceDefensiveCobweb(ctx) {
+    const now = ctx.now || Date.now();
+    if (this.pendingCobweb) return true;
+    if (now < this.cobwebPlaceCooldownUntil || !ctx.botPos || !ctx.targetPos) return false;
+    if (ctx.distance < 2.2 || ctx.distance > 4.2 || ctx.botInCobweb || ctx.targetInCobweb) return false;
+    if (typeof this.bot.spectra?.place !== 'function') return false;
+
+    const webItem = this.bot?.inventory?.items?.().find((i) => i.name === 'cobweb' && i.slot >= 36 && i.slot <= 44);
+    if (!webItem) return false;
+
+    const mid = ctx.botPos.plus(ctx.targetPos).scaled(0.5);
+    const groundPos = mid.floored().offset(0, -1, 0);
+    const groundBlock = this.bot.blockAt?.(groundPos);
+    const targetAirBlock = this.bot.blockAt?.(mid.floored());
+    if (!groundBlock || groundBlock.boundingBox !== 'block' || !targetAirBlock || targetAirBlock.name !== 'air') {
+      return false;
+    }
+
+    this.pendingCobweb = {
+      groundPos: groundBlock.position.clone ? groundBlock.position.clone() : groundBlock.position,
+      aimPoint: new Vec3(groundBlock.position.x + 0.5, groundBlock.position.y + 1.0, groundBlock.position.z + 0.5),
+      startedAt: now,
+    };
+    return this.stepPendingCobweb(ctx);
+  }
+
+  stepPendingCobweb(ctx) {
+    const job = this.pendingCobweb;
+    if (!job) return false;
+    const now = ctx.now || Date.now();
+
+    if (now - job.startedAt > 280 || ctx.botInCobweb || ctx.distance > 4.6 || !ctx.botPos) {
+      this.pendingCobweb = null;
+      return false;
+    }
+
+    const webItem = this.bot?.inventory?.items?.().find((i) => i.name === 'cobweb' && i.slot >= 36 && i.slot <= 44);
+    if (!webItem) {
+      this.pendingCobweb = null;
+      return false;
+    }
+
+    const aim = typeof this.combat?.aimAtPointSmooth === 'function'
+      ? this.combat.aimAtPointSmooth(job.aimPoint, { urgency: 'high', yawTol: 0.30, pitchTol: 0.25 })
+      : { aligned: true };
+
+    if (!aim.aligned && now - job.startedAt < 220) {
+      return true;
+    }
+
+    this.pendingCobweb = null;
+    this.cobwebPlaceCooldownUntil = now + 2200;
+    const prevSlot = typeof this.bot.quickBarSlot === 'number' ? this.bot.quickBarSlot : 0;
+    try {
+      this.selectHotbarSlot(webItem.slot - 36);
+      Promise.resolve(this.bot.spectra.place(job.groundPos, new Vec3(0, 1, 0), { item: webItem }))
+        .catch(() => {})
+        .finally(() => {
+          try {
+            this.selectHotbarSlot(prevSlot);
+          } catch (_) {}
+        });
+      return true;
+    } catch (_) {
+      try {
+        this.selectHotbarSlot(prevSlot);
+      } catch (_) {}
+      return false;
+    }
+  }
+
+  shouldUsePreDisengageHit(ctx, now, reach, escapeYaw, enemyRetreating) {
+    if (ctx.botInCobweb || enemyRetreating || reach > 2.95) return false;
+    if ((ctx.cooldownProgress ?? 0) < 0.72) return false;
+    if (now - (this.combat?.lastAttackAt || 0) < 420) return false;
+    const curYaw = this.combat?.aimInitialized
+      ? this.combat.aimYaw
+      : (typeof this.bot.entity?.yaw === 'number' ? this.bot.entity.yaw : 0);
+    // If already turned mostly away toward escapeYaw, keep running instead of turning back
+    return Math.abs(normalizeAngle(escapeYaw - curYaw)) > 1.25;
   }
 
   /**
@@ -817,28 +1122,33 @@ class HealingEngine {
     const offHandItem = this.bot.inventory?.slots?.[45] || null;
     const heldItem = this.bot.heldItem || null;
     const holdingShield = Boolean(offHandItem?.name === 'shield' || heldItem?.name === 'shield');
-    const effectiveShieldBuffer = (holdingShield && !shieldOnCooldown && !enemyHoldingAxe) ? 4.0 : 0.0;
+    const effectiveShieldBuffer = holdingShield && !shieldOnCooldown && !enemyHoldingAxe ? 4.0 : 0.0;
 
     // A. Effective Survival Buffer (NO Totem Inflation!)
     const effectiveSurvivalBuffer = Math.max(
-      1.0,
+      0.5,
       (hp + absorption) * armor.armorToughnessFactor + regenBonus + effectiveShieldBuffer
     );
 
     // B. Incoming Burst Risk
-    const strengthMod = this.hasActiveStrengthOrPotKit(ctx) ? 1.5 : 1.0;
+    const strengthMod = this.hasEnemyStrengthII(ctx, now) ? 1.5 : 1.0;
     const botInCobweb = Boolean(ctx.botInCobweb);
     let vulnerabilityMod = 1.0;
     if (botInCobweb) vulnerabilityMod *= 1.6;
     if (shieldOnCooldown) vulnerabilityMod *= 1.3;
-    if (!ctx.botOnGround) vulnerabilityMod *= 1.25;
+    // Airborne / Rising (cannot jump-reset): ignore our own deliberate falling crit jumps
+    if (!ctx.botOnGround && ((ctx.botVelY ?? 0) >= -0.04 || Boolean(ctx.recentlyHit))) {
+      vulnerabilityMod *= 1.25;
+    }
 
     const recentPressure = this.getRecentPressure(now);
     const dist = Number.isFinite(ctx.distance) ? ctx.distance : 99;
     const reach = Number.isFinite(ctx.reachDist) ? ctx.reachDist : dist;
     const enemyState = this.getEnemyEatingOrPottingState(ctx);
-    const enemyApproaching = this.combat.ai?.isTargetApproaching?.(ctx.botPos, ctx.targetEntity, ctx.targetVel) ?? false;
-    const enemyRetreating = this.combat.ai?.isTargetRetreating?.(ctx.botPos, ctx.targetEntity, ctx.targetVel) ?? false;
+    const enemyApproaching = this.combat?.ai?.isTargetApproaching?.(ctx.botPos, ctx.targetEntity, ctx.targetVel) ?? false;
+    const enemyRetreating =
+      Boolean(ctx.targetRetreating) ||
+      (this.combat?.ai?.isTargetRetreating?.(ctx.botPos, ctx.targetEntity, ctx.targetVel) ?? false);
 
     let proximityFactor = 1.0;
     if (dist < 2.4 && enemyApproaching) {
@@ -860,81 +1170,218 @@ class HealingEngine {
     }
 
     // D. Independent LethalPopCheck (Zero-Tick Totem Offhand Controller)
-    const maxSingleHitBurst = (armor.baseEnemyCrit * strengthMod * vulnerabilityMod) * 1.15;
+    const maxSingleHitBurst = armor.baseEnemyCrit * strengthMod * vulnerabilityMod * 1.15;
+    const singleHitLethal = (hp + absorption) * armor.armorToughnessFactor <= maxSingleHitBurst && dist <= 4.5;
     const lethalPopCheck = Boolean(
-      ((hp + absorption) * armor.armorToughnessFactor <= maxSingleHitBurst && dist <= 4.5) ||
-      dangerScore >= tCrit ||
-      (botInCobweb && dist < 3.5 && hp <= 12.0)
+      singleHitLethal ||
+        dangerScore >= tCrit ||
+        (botInCobweb && dist < 3.5 && hp <= 12.0)
     );
 
     if (lethalPopCheck && inv.totemCount > 0) {
       this.triggerOffhandEquip('totem');
     } else if (dangerScore < 0.60 && !lethalPopCheck) {
-      // Only swap Shield back to offhand when DangerScore < 0.60 and not intentionally holding/eating an offhand gapple
       if (
         this.bot.utils?.hasShield?.() &&
         offHandItem?.name !== 'shield' &&
         !offHandItem?.name?.includes('golden_apple') &&
-        this.phase !== 'EATING_GAP'
+        this.phase !== 'EATING_GAP' &&
+        this.potPhase === 'IDLE' &&
+        !ctx.isBusy
       ) {
         this.triggerOffhandEquip('shield');
       }
     }
 
     const band = dangerScore < 0.35 ? 1 : dangerScore < 0.70 ? 2 : dangerScore < tCrit ? 3 : 4;
+    const isWinningTrade = this.evaluateWinningTrade(ctx, hp, absorption, recentPressure, dist, enemyState);
+    const enemySwingAge = this.combat?.ai?.lastTargetSwingAt > 0 ? now - this.combat.ai.lastTargetSwingAt : Infinity;
+    const enemyCd = this.combat?.ai?.opponentEstimatedCooldown || 625;
+    const enemyWeaponReady = (this.combat?.ai?.lastTargetSwingAt || 0) === 0 || enemySwingAge >= enemyCd * 0.80;
+
     if (`${band}` !== this.lastDebugBand && now - this.lastDebugBandAt > 300) {
       this.lastDebugBand = `${band}`;
       this.lastDebugBandAt = now;
-      this.combat.debugLog(
+      this.combat?.debugLog?.(
         'HEAL_BAND',
-        `B${band} danger=${dangerScore.toFixed(2)}/${tCrit.toFixed(2)} hp=${hp.toFixed(1)}+${absorption.toFixed(1)} buf=${effectiveSurvivalBuffer.toFixed(1)} risk=${incomingBurstRisk.toFixed(1)} lethalPop=${lethalPopCheck ? 1 : 0} dist=${dist.toFixed(2)}`
+        `B${band} danger=${dangerScore.toFixed(2)}/${tCrit.toFixed(2)} hp=${hp.toFixed(1)}+${absorption.toFixed(1)} buf=${effectiveSurvivalBuffer.toFixed(1)} risk=${incomingBurstRisk.toFixed(1)} lethalPop=${lethalPopCheck ? 1 : 0} win=${isWinningTrade ? 1 : 0} dist=${dist.toFixed(2)}`
       );
     }
 
-    // Step 0: Continue active Splash Pot state machine if running
-    if (this.potPhase !== 'IDLE') {
-      const busy = this.stepPotStateMachine(ctx);
-      if (busy) {
-        return this.publishMetrics({
-          dangerScore,
-          tCrit,
-          band,
-          lethalPopCheck,
-          effectiveSurvivalBuffer,
-          incomingBurstRisk,
-          recentPressure,
-          maxSingleHitBurst,
-          absorption,
-          armorToughnessFactor: armor.armorToughnessFactor,
-          regenBonus,
-          effectiveShieldBuffer,
-          shieldDisabled: shieldOnCooldown,
-          inv,
-          enemyHoldingAxe,
-          action: 'potting',
+    const base = {
+      now,
+      dangerScore,
+      tCrit,
+      band,
+      lethalPopCheck,
+      effectiveSurvivalBuffer,
+      incomingBurstRisk,
+      recentPressure,
+      maxSingleHitBurst,
+      absorption,
+      armorToughnessFactor: armor.armorToughnessFactor,
+      regenBonus,
+      effectiveShieldBuffer,
+      shieldDisabled: shieldOnCooldown,
+      inv,
+      enemyHoldingAxe,
+      isWinningTrade,
+    };
+
+    const emit = (overrides = {}) => {
+      this.kbWaitActive = Boolean(overrides.waitingForKbDisengage);
+      return this.publishMetrics({ ...base, ...overrides });
+    };
+    const emitPotting = () =>
+      emit({
+        action: 'potting',
+        blocksCombatAttack: true,
+        blocksCombatMovement: true,
+        blocksCombatAim: true,
+      });
+    const emitEating = (wantsDisengage = true) => {
+      let escapeYaw = null;
+      let eatRunningAway = false;
+      if (wantsDisengage && !botInCobweb && typeof this.eatEscapeYaw === 'number' && Number.isFinite(this.eatEscapeYaw)) {
+        if (ctx.botPos && ctx.targetPos && this.combat?.probeDirection) {
+          const dx = -Math.sin(this.eatEscapeYaw);
+          const dz = -Math.cos(this.eatEscapeYaw);
+          const probe = this.combat.probeDirection(ctx.botPos, dx, dz, [0.9, 1.8]);
+          if (probe.wallBlocked || (probe.blocked && !probe.canStepJump)) {
+            this.eatEscapeYaw = this.computeBestEscapeYaw(ctx);
+          }
+        }
+        escapeYaw = this.eatEscapeYaw;
+        eatRunningAway = true;
+      }
+      return emit({
+        action: 'eating_gap',
+        escapeYaw,
+        eatRunningAway,
+        wantsDisengage,
+        blocksCombatAttack: true,
+      });
+    };
+    const emitDisengage = (action, allowWeb = false, { commitGap = false, tryWeb = false } = {}) => {
+      const escapeYaw = botInCobweb ? null : this.computeBestEscapeYaw(ctx);
+      if (escapeYaw !== null) this.lastEscapeYaw = escapeYaw;
+
+      const curYaw = this.combat?.aimInitialized
+        ? this.combat.aimYaw
+        : (typeof this.bot.entity?.yaw === 'number' ? this.bot.entity.yaw : 0);
+      const alreadyTurnedAway = escapeYaw !== null && Math.abs(normalizeAngle(escapeYaw - curYaw)) <= 1.25;
+
+      const newestDmgAt =
+        this.recentDamageEvents.length > 0 ? this.recentDamageEvents[this.recentDamageEvents.length - 1].at : 0;
+      const lastHitTakenAt = Math.max(this.combat?.lastHurtAt || 0, newestDmgAt);
+      const justTookHit = lastHitTakenAt > 0 && now - lastHitTakenAt <= 140;
+
+      if (this.kbWaitActive && justTookHit) {
+        this.kbBoostUntil = Math.max(this.kbBoostUntil, now + 480);
+      } else if (justTookHit && !alreadyTurnedAway && !botInCobweb) {
+        this.kbBoostUntil = Math.max(this.kbBoostUntil, now + 420);
+      }
+
+      const kbBoostActive = now < this.kbBoostUntil;
+      const alreadyCommitted = now < this.committedToGapUntil;
+      const enemyActivelyAttacking = Boolean(
+        !botInCobweb &&
+          !enemyRetreating &&
+          !enemyState.isEating &&
+          !enemyState.isPotting &&
+          !ctx.targetFacingAway &&
+          reach <= 3.35 &&
+          (ctx.targetAimingAtMe ?? true) &&
+          (enemyWeaponReady || (ctx.enemyCooldownProgress ?? 1) >= 0.55 || enemyApproaching)
+      );
+      const canSafelyTankOneHit = !singleHitLethal || inv.totemCount > 0 || hp > 6.0;
+
+      // Stay in normal melee with no fixed timer while enemy is actively trading in reach;
+      // the instant they hit us (or drop out of close melee), fly out 180° immediately on KB.
+      const waitingForKbDisengage = Boolean(
+        !kbBoostActive &&
+          !alreadyCommitted &&
+          !alreadyTurnedAway &&
+          enemyActivelyAttacking &&
+          canSafelyTankOneHit &&
+          !allowWeb &&
+          !this.pendingCobweb
+      );
+
+      if (waitingForKbDisengage) {
+        return emit({
+          action: 'melee_wait_kb',
+          escapeYaw: null,
+          wantPreDisengageHit: false,
+          waitingForKbDisengage: true,
+          kbBoostActive: false,
           wantsDisengage: false,
           forceFlyoutDisengage: false,
           allowCobwebPlace: false,
-          blocksCombatAttack: true,
-          blocksCombatMovement: true,
-          blocksCombatAim: true,
+          blocksCombatAim: false,
         });
+      }
+
+      if (commitGap && inv.gapCount > 0 && !botInCobweb && !alreadyCommitted) {
+        this.committedToGapStartedAt = now;
+        this.committedToGapUntil = now + 2600;
+      }
+
+      const effectiveAllowWeb = allowWeb || (tryWeb && !kbBoostActive && this.tryPlaceDefensiveCobweb(ctx));
+      const wantPreDisengageHit =
+        !kbBoostActive &&
+        escapeYaw !== null &&
+        this.shouldUsePreDisengageHit(ctx, now, reach, escapeYaw, enemyRetreating);
+      const justStartedDisengage = this.committedToGapStartedAt > 0 && now - this.committedToGapStartedAt < 420;
+      const forceFlyoutDisengage = Boolean(
+        !kbBoostActive &&
+          !botInCobweb &&
+          reach <= 3.05 &&
+          justStartedDisengage &&
+          (wantPreDisengageHit || ctx.recentlyHit)
+      );
+      return emit({
+        action: kbBoostActive ? 'kb_boost_disengage' : action,
+        escapeYaw,
+        wantPreDisengageHit,
+        waitingForKbDisengage: false,
+        kbBoostActive,
+        wantsDisengage: !botInCobweb,
+        forceFlyoutDisengage,
+        allowCobwebPlace: Boolean(effectiveAllowWeb),
+        blocksCombatAim: Boolean(this.pendingCobweb),
+      });
+    };
+
+    // Step 0: Continue active Splash Pot state machine if running
+    if (this.potPhase !== 'IDLE') {
+      if (this.stepPotStateMachine(ctx, dangerScore, tCrit)) {
+        return emitPotting();
       }
     }
 
-    // Compute enemy weapon readiness for Universal Rule IV
-    const enemySwingAge = this.combat.ai?.lastTargetSwingAt > 0 ? now - this.combat.ai.lastTargetSwingAt : Infinity;
-    const enemyCd = this.combat.ai?.opponentEstimatedCooldown || 625;
-    const enemyWeaponReady = this.combat.ai?.lastTargetSwingAt === 0 || enemySwingAge >= enemyCd * 0.80;
+    // Step 0B: Continue smooth-aimed defensive cobweb if queued (yield immediately to Band 4 potting)
+    if (this.pendingCobweb) {
+      if (band === 4 && inv.splashPotCount > 0 && hp <= 8.0) {
+        this.pendingCobweb = null;
+      } else if (this.stepPendingCobweb(ctx)) {
+        return emitDisengage(band >= 4 ? 'band4_kb_stall_disengage' : 'band3_create_window', true);
+      }
+    }
 
-    // Step 1: Active Gapple State Machine (Rules III, IV)
+
+
+    // Step 1: Active Gapple State Machine (Rules III & IV — NO Rule II fake-gap cancel)
     if (this.phase === 'EATING_GAP') {
       const eatElapsedMs = now - this.eatStartedAt;
-      const eatTicks = this.combat.tickCount - this.eatStartTick;
+      const eatTicks = (this.combat?.tickCount ?? 0) - this.eatStartTick;
       const curAbs = this.getBotAbsorption();
       const curSlotCount = this.eatSlotIndex >= 0 ? this.getTotalGapCountInSlot(this.eatSlotIndex) : 0;
       const stackDecremented =
-        this.eatSlotIndex >= 0 && this.eatStartGapCount > 0 && curSlotCount < this.eatStartGapCount && eatElapsedMs >= 1150;
+        this.eatSlotIndex >= 0 &&
+        this.eatStartGapCount > 0 &&
+        curSlotCount < this.eatStartGapCount &&
+        eatElapsedMs >= 1150;
       const spectraStoppedUsing =
         this.eatInitiatedUsing && !this.bot?.spectra?.state?.using && eatElapsedMs >= 1450;
 
@@ -947,37 +1394,13 @@ class HealingEngine {
         spectraStoppedUsing;
 
       if (serverConfirmed) {
-        this.completeGapZeroTick();
-        return this.publishMetrics({
-          dangerScore,
-          tCrit,
-          band,
-          lethalPopCheck,
-          effectiveSurvivalBuffer,
-          incomingBurstRisk,
-          recentPressure,
-          maxSingleHitBurst,
-          absorption,
-          armorToughnessFactor: armor.armorToughnessFactor,
-          regenBonus,
-          effectiveShieldBuffer,
-          shieldDisabled: shieldOnCooldown,
-          inv,
-          enemyHoldingAxe,
-          action: 'post_eat_fast_attack',
-          wantsDisengage: false,
-          forceFlyoutDisengage: false,
-          allowCobwebPlace: false,
-          blocksCombatAttack: false,
-          blocksCombatMovement: false,
-          blocksCombatAim: false,
-        });
+        this.completeGapZeroTick(now);
+        return emit({ action: 'post_eat_fast_attack' });
       }
 
-      // Rule IV: Gap Hysteresis (Anti-Cancel Lock after > 12 ticks / 600ms)
-      const inHysteresisLock = eatTicks > 12 || eatElapsedMs > 600;
+      // Rule IV: Gap Hysteresis — only abort on genuine lethal Band 4 / LethalPopCheck breach < 2.4m (or timeout)
       const emergencyBreach =
-        dist < 2.4 && enemyWeaponReady && (dangerScore >= tCrit || lethalPopCheck);
+        dist < 2.4 && enemyWeaponReady && (dangerScore >= tCrit || lethalPopCheck) && (eatTicks >= 0);
 
       if (emergencyBreach) {
         this.cancelGap('emergency_breach_band4');
@@ -987,165 +1410,67 @@ class HealingEngine {
             bodyBlocked: hp <= 4.0 && dist < 2.2,
             doublePot: dangerScore >= tCrit && inv.splashPotCount >= 2,
           });
-          return this.publishMetrics({
-            dangerScore,
-            tCrit,
-            band,
-            lethalPopCheck,
-            effectiveSurvivalBuffer,
-            incomingBurstRisk,
-            recentPressure,
-            maxSingleHitBurst,
-            absorption,
-            armorToughnessFactor: armor.armorToughnessFactor,
-            regenBonus,
-            effectiveShieldBuffer,
-            shieldDisabled: shieldOnCooldown,
-            inv,
-            enemyHoldingAxe,
-            action: 'potting',
-            wantsDisengage: false,
-            forceFlyoutDisengage: false,
-            allowCobwebPlace: false,
-            blocksCombatAttack: true,
-            blocksCombatMovement: true,
-            blocksCombatAim: true,
-          });
+          return emitPotting();
         }
-      } else if (!inHysteresisLock && dist < 2.35 && band === 1) {
-        this.cancelGap('early_low_danger_breach');
       } else if (eatElapsedMs > 2350) {
         this.cancelGap('eat_timeout');
       } else {
-        // Continue holding USE_ITEM while kiting cleanly (supports both offhand & mainhand)
-        if (!this.isBotUsingItem() && eatElapsedMs > 120) {
+        // Hold USE_ITEM until server confirms consumption (retry after slot sync if needed)
+        const curTick = this.combat?.tickCount ?? 0;
+        if (!this.isBotUsingItem() && curTick > this.lastSlotSwitchTick && (eatElapsedMs === 0 || eatElapsedMs >= 45)) {
           if (this.eatHand === 'offhand') {
             this.bot.activateItem(true);
           } else if (this.eatSlotIndex >= 36 && this.eatSlotIndex <= 44) {
-            this.bot.activateItem(false);
+            this.selectHotbarSlot(this.eatSlotIndex - 36);
+            if (curTick > this.lastSlotSwitchTick) {
+              this.bot.activateItem(false);
+            }
           }
         }
-        return this.publishMetrics({
-          dangerScore,
-          tCrit,
-          band,
-          lethalPopCheck,
-          effectiveSurvivalBuffer,
-          incomingBurstRisk,
-          recentPressure,
-          maxSingleHitBurst,
-          absorption,
-          armorToughnessFactor: armor.armorToughnessFactor,
-          regenBonus,
-          effectiveShieldBuffer,
-          shieldDisabled: shieldOnCooldown,
-          inv,
-          enemyHoldingAxe,
-          action: 'eating_gap',
-          wantsDisengage: true,
-          forceFlyoutDisengage: false,
-          allowCobwebPlace: false,
-          blocksCombatAttack: true,
-          blocksCombatMovement: false, // Combat.js handles mobile gap kiting when ctx.isEating is true
-          blocksCombatAim: false,
-        });
+        return emitEating(true);
       }
     }
 
-    // Step 1B: Committed Gap Disengage Latch — once we commit to running to eat a gap,
-    // NEVER cancel the run and turn back just because regen ticked HP up or distance lowered DangerScore!
+    // Step 1B: Committed Gap Disengage Latch (prevents turning back early when regen ticks HP up)
     if (now < this.committedToGapUntil && inv.gapCount > 0 && !botInCobweb) {
-      if (hp <= 6.0 && dist < 2.2 && inv.splashPotCount > 0) {
+      if (hp > 13.0 && isWinningTrade && !lethalPopCheck) {
         this.committedToGapUntil = 0;
-        this.startVectoredSplashPot(ctx, {
-          bodyBlocked: true,
-          doublePot: inv.splashPotCount >= 2,
-        });
-        return this.publishMetrics({
-          dangerScore,
-          tCrit,
-          band,
-          lethalPopCheck,
-          effectiveSurvivalBuffer,
-          incomingBurstRisk,
-          recentPressure,
-          maxSingleHitBurst,
-          absorption,
-          armorToughnessFactor: armor.armorToughnessFactor,
-          regenBonus,
-          effectiveShieldBuffer,
-          shieldDisabled: shieldOnCooldown,
-          inv,
-          enemyHoldingAxe,
-          action: 'potting',
-          wantsDisengage: false,
-          forceFlyoutDisengage: false,
-          allowCobwebPlace: false,
-          blocksCombatAttack: true,
-          blocksCombatMovement: true,
-          blocksCombatAim: true,
-        });
-      }
-
-      if (dist >= 3.5 || enemyRetreating || enemyState.isEating) {
-        if (this.beginFastGapple(ctx)) {
-          return this.publishMetrics({
-            dangerScore,
-            tCrit,
-            band,
-            lethalPopCheck,
-            effectiveSurvivalBuffer,
-            incomingBurstRisk,
-            recentPressure,
-            maxSingleHitBurst,
-            absorption,
-            armorToughnessFactor: armor.armorToughnessFactor,
-            regenBonus,
-            effectiveShieldBuffer,
-            shieldDisabled: shieldOnCooldown,
-            inv,
-            enemyHoldingAxe,
-            action: 'eating_gap',
-            wantsDisengage: true,
-            forceFlyoutDisengage: false,
-            allowCobwebPlace: false,
-            blocksCombatAttack: true,
-            blocksCombatMovement: false,
-            blocksCombatAim: false,
+        this.committedToGapStartedAt = 0;
+        this.lastEscapeYaw = null;
+        this.kbWaitActive = false;
+        this.kbBoostUntil = 0;
+      } else {
+        if (hp <= 6.0 && dist < 2.2 && inv.splashPotCount > 0) {
+          this.committedToGapUntil = 0;
+          this.committedToGapStartedAt = 0;
+          this.startVectoredSplashPot(ctx, {
+            bodyBlocked: true,
+            doublePot: inv.splashPotCount >= 2,
           });
+          return emitPotting();
         }
-      }
 
-      return this.publishMetrics({
-        dangerScore,
-        tCrit,
-        band,
-        lethalPopCheck,
-        effectiveSurvivalBuffer,
-        incomingBurstRisk,
-        recentPressure,
-        maxSingleHitBurst,
-        absorption,
-        armorToughnessFactor: armor.armorToughnessFactor,
-        regenBonus,
-        effectiveShieldBuffer,
-        shieldDisabled: shieldOnCooldown,
-        inv,
-        enemyHoldingAxe,
-        action: 'band4_disengage_to_5m',
-        wantsDisengage: true,
-        forceFlyoutDisengage: reach <= 3.05,
-        allowCobwebPlace: false,
-        blocksCombatAttack: false,
-        blocksCombatMovement: false,
-        blocksCombatAim: false,
-      });
+        const remainingMs = this.committedToGapUntil - now;
+        const boxedInFallback = (Boolean(ctx.backWallBlocked) || remainingMs < 900) && dist >= 3.8;
+        if (dist >= 5.0 || enemyRetreating || enemyState.isEating || boxedInFallback) {
+          if (this.beginFastGapple(ctx, { keepEscapeYaw: true })) {
+            return emitEating(true);
+          }
+        }
+
+        return emitDisengage(band >= 4 ? 'band4_disengage_to_5m' : 'band3_create_window', false);
+      }
     } else if (now >= this.committedToGapUntil) {
       this.committedToGapUntil = 0;
+      this.committedToGapStartedAt = 0;
+      this.lastEscapeYaw = null;
+      if (now >= this.kbBoostUntil) {
+        this.kbBoostUntil = 0;
+      }
     }
 
-    // Rule I: Check Opponent Gapping Close (< 2.6m) -> Cancel healing desire and run Gap Punish
-    if (enemyState.isEating && dist < 2.6 && !botInCobweb) {
+    // Rule I: Symmetric Opponent Check — enemy gapping close (< 2.6m) -> 3 crits -> 1 falling sprint hit
+    if (enemyState.isEating && !enemyState.isPotting && dist < 2.6 && !botInCobweb) {
       this.gapPunishLastSeenEatingAt = now;
       if (now >= this.gapPunishUntil && now >= this.gapPunishReadyToEatUntil) {
         this.gapPunishStartedAt = now;
@@ -1156,8 +1481,8 @@ class HealingEngine {
     } else if (now < this.gapPunishUntil) {
       const enemyAttackedSinceGap =
         this.gapPunishStartedAt > 0 &&
-        ((this.combat.lastHurtAt || 0) >= this.gapPunishStartedAt ||
-          (this.combat.ai?.lastTargetSwingAt || 0) >= this.gapPunishStartedAt);
+        ((this.combat?.lastHurtAt || 0) >= this.gapPunishStartedAt ||
+          (this.combat?.ai?.lastTargetSwingAt || 0) >= this.gapPunishStartedAt);
       const stoppedEatingTooLong =
         !enemyState.isEating &&
         this.gapPunishLastSeenEatingAt > 0 &&
@@ -1177,474 +1502,177 @@ class HealingEngine {
     }
 
     if (now < this.gapPunishUntil && dist < 3.6) {
-      return this.publishMetrics({
-        dangerScore,
-        tCrit,
-        band,
-        lethalPopCheck,
-        effectiveSurvivalBuffer,
-        incomingBurstRisk,
-        recentPressure,
-        maxSingleHitBurst,
-        absorption,
-        armorToughnessFactor: armor.armorToughnessFactor,
-        regenBonus,
-        effectiveShieldBuffer,
-        shieldDisabled: shieldOnCooldown,
-        inv,
-        enemyHoldingAxe,
+      return emit({
         action: this.gapPunishCrits < 3 ? 'gap_punish_crits' : 'gap_punish_sprint_hit',
-        wantsDisengage: false,
-        forceFlyoutDisengage: false,
-        allowCobwebPlace: false,
-        blocksCombatAttack: false,
-        blocksCombatMovement: false,
-        blocksCombatAim: false,
       });
     }
 
-    if (now < this.gapPunishReadyToEatUntil && inv.gapCount > 0 && !botInCobweb && dist >= 2.8) {
+    // Post-punish own gap only if actually hurt and enemy is not an immediate finish
+    if (
+      now < this.gapPunishReadyToEatUntil &&
+      inv.gapCount > 0 &&
+      !botInCobweb &&
+      dist >= 3.0 &&
+      hp <= 14.0 &&
+      !ctx.targetLowHp
+    ) {
       if (this.beginFastGapple(ctx)) {
         this.gapPunishReadyToEatUntil = 0;
-        return this.publishMetrics({
-          dangerScore,
-          tCrit,
-          band,
-          lethalPopCheck,
-          effectiveSurvivalBuffer,
-          incomingBurstRisk,
-          recentPressure,
-          maxSingleHitBurst,
-          absorption,
-          armorToughnessFactor: armor.armorToughnessFactor,
-          regenBonus,
-          effectiveShieldBuffer,
-          shieldDisabled: shieldOnCooldown,
-          inv,
-          enemyHoldingAxe,
-          action: 'eating_gap',
-          wantsDisengage: true,
-          forceFlyoutDisengage: false,
-          allowCobwebPlace: false,
-          blocksCombatAttack: true,
-          blocksCombatMovement: false,
-          blocksCombatAim: false,
-        });
+        return emitEating(true);
       }
     }
 
     // === BAND 1: LOW DANGER (DangerScore < 0.35) ===
     // 100% Melee & Pressure. Healing completely locked.
     if (band === 1) {
-      return this.publishMetrics({
-        dangerScore,
-        tCrit,
-        band,
-        lethalPopCheck,
-        effectiveSurvivalBuffer,
-        incomingBurstRisk,
-        recentPressure,
-        maxSingleHitBurst,
-        absorption,
-        armorToughnessFactor: armor.armorToughnessFactor,
-        regenBonus,
-        effectiveShieldBuffer,
-        shieldDisabled: shieldOnCooldown,
-        inv,
-        enemyHoldingAxe,
-        action: 'melee',
-        wantsDisengage: false,
-        forceFlyoutDisengage: false,
-        allowCobwebPlace: false,
-        blocksCombatAttack: false,
-        blocksCombatMovement: false,
-        blocksCombatAim: false,
-      });
+      return emit({ action: 'melee' });
     }
 
-    // === BAND 2: MEDIUM DANGER / OPPORTUNISTIC GAP ONLY (0.35 <= DangerScore < 0.70) ===
-    // Never S-away or disengage from trades here — Combat/CombatAI handles 100% of melee!
+    const canGapCooldown = now >= this.postGapCooldownUntil;
+
+    // === BAND 2: MEDIUM DANGER / OPPORTUNISTIC SUSTAIN (0.35 <= DangerScore < 0.70) ===
+    // Rely on melee during trades; never disengage after 1-2 hits just for saturation.
     if (band === 2) {
-      // 1. Symmetric Mirror Gap ONLY when actually hurt (hp <= 15.0) & outside immediate swing pocket (dist >= 3.4m)
-      if ((enemyState.isEating || enemyState.isPotting) && hp <= 15.0 && dist >= 3.4 && inv.gapCount > 0 && !botInCobweb) {
+      // 1. Symmetric Mirror Gap (enemy eating/potting at safe dist >= 3.4m, bot genuinely hurt, not dominating trade)
+      if (
+        (enemyState.isEating || enemyState.isPotting) &&
+        dist >= 3.4 &&
+        hp <= 14.5 &&
+        inv.gapCount > 0 &&
+        !botInCobweb &&
+        (canGapCooldown || hp <= 10.0) &&
+        (!isWinningTrade || (hp <= 11.0 && dist >= 4.2))
+      ) {
         if (this.beginFastGapple(ctx)) {
-          return this.publishMetrics({
-            dangerScore,
-            tCrit,
-            band,
-            lethalPopCheck,
-            effectiveSurvivalBuffer,
-            incomingBurstRisk,
-            recentPressure,
-            maxSingleHitBurst,
-            absorption,
-            armorToughnessFactor: armor.armorToughnessFactor,
-            regenBonus,
-            effectiveShieldBuffer,
-            shieldDisabled: shieldOnCooldown,
-            inv,
-            enemyHoldingAxe,
-            action: 'eating_gap',
-            wantsDisengage: true,
-            forceFlyoutDisengage: false,
-            allowCobwebPlace: false,
-            blocksCombatAttack: true,
-            blocksCombatMovement: false,
-            blocksCombatAim: false,
-          });
+          return emitEating(true);
         }
       }
 
-      // 2. Trap Window Gap (enemy webbed/stunned & bot actually needs heal hp <= 15.0)
+      // 2. Trap Window Gap (enemy webbed/shield-stunned at 2.2-3.0m, hurt, not winning hard)
       const enemyTrapped = Boolean(ctx.targetInCobweb || ctx.shieldDisabled);
-      if (enemyTrapped && dist >= 2.4 && dist <= 3.1 && inv.gapCount > 0 && !botInCobweb && hp <= 15.0) {
+      if (
+        enemyTrapped &&
+        dist >= 2.2 &&
+        dist <= 3.0 &&
+        inv.gapCount > 0 &&
+        !botInCobweb &&
+        hp <= 14.0 &&
+        canGapCooldown &&
+        (!isWinningTrade || hp <= 10.0)
+      ) {
         if (this.beginFastGapple(ctx)) {
-          return this.publishMetrics({
-            dangerScore,
-            tCrit,
-            band,
-            lethalPopCheck,
-            effectiveSurvivalBuffer,
-            incomingBurstRisk,
-            recentPressure,
-            maxSingleHitBurst,
-            absorption,
-            armorToughnessFactor: armor.armorToughnessFactor,
-            regenBonus,
-            effectiveShieldBuffer,
-            shieldDisabled: shieldOnCooldown,
-            inv,
-            enemyHoldingAxe,
-            action: 'eating_gap',
-            wantsDisengage: false,
-            forceFlyoutDisengage: false,
-            allowCobwebPlace: false,
-            blocksCombatAttack: true,
-            blocksCombatMovement: false,
-            blocksCombatAim: false,
-          });
+          return emitEating(false);
         }
       }
 
-      // 3. Natural out-of-combat Saturation Refill ONLY if already >= 4.8m apart (NEVER disengage from melee!)
-      const needsSaturation = (this.bot.food ?? 20) < 16 || (this.bot.foodSaturation ?? 5) <= 0.05;
-      if (needsSaturation && inv.gapCount > 0 && !botInCobweb && (dist >= 4.8 || (dist >= 4.0 && enemyRetreating))) {
+      // 3. Strictly gated Saturation Refill (ONLY when genuinely hungry, out of melee, cooled down, and NOT after 1-2 hits)
+      const food = this.bot.food ?? 20;
+      const sat = this.bot.foodSaturation ?? 5;
+      const genuinelyHungry = food <= 14 || (sat <= 0.05 && food <= 17 && hp <= 16.0);
+      const outOfRecentExchange = now - (this.combat?.lastHurtAt || 0) >= 1800 || dist >= 6.0;
+      const safeSatSpacing = dist >= 5.2 || (dist >= 4.2 && enemyRetreating);
+      if (
+        genuinelyHungry &&
+        !isWinningTrade &&
+        !botInCobweb &&
+        inv.gapCount > 0 &&
+        canGapCooldown &&
+        now - this.lastSatGapAt >= 8000 &&
+        outOfRecentExchange &&
+        safeSatSpacing
+      ) {
         if (this.beginFastGapple(ctx)) {
-          return this.publishMetrics({
-            dangerScore,
-            tCrit,
-            band,
-            lethalPopCheck,
-            effectiveSurvivalBuffer,
-            incomingBurstRisk,
-            recentPressure,
-            maxSingleHitBurst,
-            absorption,
-            armorToughnessFactor: armor.armorToughnessFactor,
-            regenBonus,
-            effectiveShieldBuffer,
-            shieldDisabled: shieldOnCooldown,
-            inv,
-            enemyHoldingAxe,
-            action: 'eating_gap',
-            wantsDisengage: true,
-            forceFlyoutDisengage: false,
-            allowCobwebPlace: false,
-            blocksCombatAttack: true,
-            blocksCombatMovement: false,
-            blocksCombatAim: false,
-          });
+          this.lastSatGapAt = now;
+          return emitEating(true);
         }
       }
 
-      return this.publishMetrics({
-        dangerScore,
-        tCrit,
-        band,
-        lethalPopCheck,
-        effectiveSurvivalBuffer,
-        incomingBurstRisk,
-        recentPressure,
-        maxSingleHitBurst,
-        absorption,
-        armorToughnessFactor: armor.armorToughnessFactor,
-        regenBonus,
-        effectiveShieldBuffer,
-        shieldDisabled: shieldOnCooldown,
-        inv,
-        enemyHoldingAxe,
-        action: 'melee',
-        wantsDisengage: false,
-        forceFlyoutDisengage: false,
-        allowCobwebPlace: false,
-        blocksCombatAttack: false,
-        blocksCombatMovement: false,
-        blocksCombatAim: false,
-      });
+      return emit({ action: 'melee' });
     }
 
     // === BAND 3: HIGH DANGER (0.70 <= DangerScore < T_crit) ===
     if (band === 3) {
-      // Branch B — Cobwebbed Override: only pot if actually low in web
+      // Branch B — Cobwebbed Override: NEVER attempt a 5.0m disengage while webbed
       if (botInCobweb) {
         if (this.hooks.tryPearlEscape(ctx)) {
-          return this.publishMetrics({
-            dangerScore,
-            tCrit,
-            band,
-            lethalPopCheck,
-            effectiveSurvivalBuffer,
-            incomingBurstRisk,
-            recentPressure,
-            maxSingleHitBurst,
-            absorption,
-            armorToughnessFactor: armor.armorToughnessFactor,
-            regenBonus,
-            effectiveShieldBuffer,
-            shieldDisabled: shieldOnCooldown,
-            inv,
-            enemyHoldingAxe,
-            action: 'pearl_hook',
-            wantsDisengage: false,
-            forceFlyoutDisengage: false,
-            allowCobwebPlace: false,
-            blocksCombatAttack: false,
-            blocksCombatMovement: false,
-            blocksCombatAim: false,
-          });
+          return emit({ action: 'pearl_hook' });
         }
-        if (inv.splashPotCount > 0 && hp <= 11.0) {
+        const webPotHp = isWinningTrade ? 11.0 : 14.0;
+        if (inv.splashPotCount > 0 && hp <= webPotHp) {
           this.startVectoredSplashPot(ctx, {
             bodyBlocked: true,
             doublePot: hp <= 6.5 && inv.splashPotCount >= 2,
           });
-          return this.publishMetrics({
-            dangerScore,
-            tCrit,
-            band,
-            lethalPopCheck,
-            effectiveSurvivalBuffer,
-            incomingBurstRisk,
-            recentPressure,
-            maxSingleHitBurst,
-            absorption,
-            armorToughnessFactor: armor.armorToughnessFactor,
-            regenBonus,
-            effectiveShieldBuffer,
-            shieldDisabled: shieldOnCooldown,
-            inv,
-            enemyHoldingAxe,
-            action: 'potting',
-            wantsDisengage: false,
-            forceFlyoutDisengage: false,
-            allowCobwebPlace: false,
-            blocksCombatAttack: true,
-            blocksCombatMovement: true,
-            blocksCombatAim: true,
-          });
+          return emitPotting();
         }
-        return this.publishMetrics({
-          dangerScore,
-          tCrit,
-          band,
-          lethalPopCheck,
-          effectiveSurvivalBuffer,
-          incomingBurstRisk,
-          recentPressure,
-          maxSingleHitBurst,
-          absorption,
-          armorToughnessFactor: armor.armorToughnessFactor,
-          regenBonus,
-          effectiveShieldBuffer,
-          shieldDisabled: shieldOnCooldown,
-          inv,
-          enemyHoldingAxe,
-          action: 'melee',
-          wantsDisengage: false,
-          forceFlyoutDisengage: false,
-          allowCobwebPlace: false,
-          blocksCombatAttack: false,
-          blocksCombatMovement: false,
-          blocksCombatAim: false,
-        });
+        return emit({ action: 'melee' });
       }
 
-      // Symmetric Mirror Check: enemy gapping far away (>= 3.4m) while bot is hurt (hp <= 14.5)
-      if ((enemyState.isEating || enemyState.isPotting) && dist >= 3.4 && hp <= 14.5 && inv.gapCount > 0) {
+      // Winning trade in Band 3 -> stay aggro and press advantage unless dropping low or lethalPopCheck triggered
+      if (isWinningTrade && hp > 8.5 && !lethalPopCheck) {
+        return emit({ action: 'melee' });
+      }
+
+      // Symmetric Mirror Check
+      if (
+        (enemyState.isEating || enemyState.isPotting) &&
+        dist >= 3.4 &&
+        hp <= 14.5 &&
+        inv.gapCount > 0 &&
+        (canGapCooldown || hp <= 10.0) &&
+        (!isWinningTrade || hp <= 11.0)
+      ) {
         if (this.beginFastGapple(ctx)) {
-          return this.publishMetrics({
-            dangerScore,
-            tCrit,
-            band,
-            lethalPopCheck,
-            effectiveSurvivalBuffer,
-            incomingBurstRisk,
-            recentPressure,
-            maxSingleHitBurst,
-            absorption,
-            armorToughnessFactor: armor.armorToughnessFactor,
-            regenBonus,
-            effectiveShieldBuffer,
-            shieldDisabled: shieldOnCooldown,
-            inv,
-            enemyHoldingAxe,
-            action: 'eating_gap',
-            wantsDisengage: true,
-            forceFlyoutDisengage: false,
-            allowCobwebPlace: false,
-            blocksCombatAttack: true,
-            blocksCombatMovement: false,
-            blocksCombatAim: false,
-          });
+          return emitEating(true);
         }
       }
 
-      // Only trigger heal disengage in Band 3 if HP is actually low (<= 11.5); otherwise stay 100% in agro melee!
-      if (hp <= 11.5 && inv.gapCount > 0 && (now >= this.postGapCooldownUntil || hp <= 7.0)) {
-        this.committedToGapUntil = now + 2600;
-        if (dist >= 3.5 || enemyRetreating || enemyState.isEating) {
+      // Branch A — Normal Ground: Create Window (>= 5.0m or enemy retreating) -> Consume Gapple
+      if (hp <= 11.5 && inv.gapCount > 0 && (canGapCooldown || hp <= 7.5)) {
+        if (dist >= 5.0 || enemyRetreating || enemyState.isEating) {
           if (this.beginFastGapple(ctx)) {
-            return this.publishMetrics({
-              dangerScore,
-              tCrit,
-              band,
-              lethalPopCheck,
-              effectiveSurvivalBuffer,
-              incomingBurstRisk,
-              recentPressure,
-              maxSingleHitBurst,
-              absorption,
-              armorToughnessFactor: armor.armorToughnessFactor,
-              regenBonus,
-              effectiveShieldBuffer,
-              shieldDisabled: shieldOnCooldown,
-              inv,
-              enemyHoldingAxe,
-              action: 'eating_gap',
-              wantsDisengage: true,
-              forceFlyoutDisengage: false,
-              allowCobwebPlace: false,
-              blocksCombatAttack: true,
-              blocksCombatMovement: false,
-              blocksCombatAim: false,
-            });
+            return emitEating(true);
           }
         }
-
-        const allowWeb = this.tryPlaceDefensiveCobweb(ctx);
-        return this.publishMetrics({
-          dangerScore,
-          tCrit,
-          band,
-          lethalPopCheck,
-          effectiveSurvivalBuffer,
-          incomingBurstRisk,
-          recentPressure,
-          maxSingleHitBurst,
-          absorption,
-          armorToughnessFactor: armor.armorToughnessFactor,
-          regenBonus,
-          effectiveShieldBuffer,
-          shieldDisabled: shieldOnCooldown,
-          inv,
-          enemyHoldingAxe,
-          action: 'band3_create_window',
-          wantsDisengage: true,
-          forceFlyoutDisengage: reach <= 3.05,
-          allowCobwebPlace: allowWeb,
-          blocksCombatAttack: false,
-          blocksCombatMovement: false,
-          blocksCombatAim: false,
-        });
+        return emitDisengage('band3_create_window', false, { commitGap: true, tryWeb: true });
       }
 
-      if (inv.splashPotCount > 0 && hp <= 10.5) {
+      if (inv.splashPotCount > 0 && hp <= 10.0) {
         this.startVectoredSplashPot(ctx, {
           bodyBlocked: hp <= 4.0 && dist < 2.2,
           doublePot: false,
         });
-        return this.publishMetrics({
-          dangerScore,
-          tCrit,
-          band,
-          lethalPopCheck,
-          effectiveSurvivalBuffer,
-          incomingBurstRisk,
-          recentPressure,
-          maxSingleHitBurst,
-          absorption,
-          armorToughnessFactor: armor.armorToughnessFactor,
-          regenBonus,
-          effectiveShieldBuffer,
-          shieldDisabled: shieldOnCooldown,
-          inv,
-          enemyHoldingAxe,
-          action: 'potting',
-          wantsDisengage: false,
-          forceFlyoutDisengage: false,
-          allowCobwebPlace: false,
-          blocksCombatAttack: true,
-          blocksCombatMovement: true,
-          blocksCombatAim: true,
-        });
+        return emitPotting();
       }
 
-      // Healthy / mid-trade Band 3: zero interference — let Combat + CombatAI play full agro!
-      return this.publishMetrics({
-        dangerScore,
-        tCrit,
-        band,
-        lethalPopCheck,
-        effectiveSurvivalBuffer,
-        incomingBurstRisk,
-        recentPressure,
-        maxSingleHitBurst,
-        absorption,
-        armorToughnessFactor: armor.armorToughnessFactor,
-        regenBonus,
-        effectiveShieldBuffer,
-        shieldDisabled: shieldOnCooldown,
-        inv,
-        enemyHoldingAxe,
-        action: 'melee',
-        wantsDisengage: false,
-        forceFlyoutDisengage: false,
-        allowCobwebPlace: false,
-        blocksCombatAttack: false,
-        blocksCombatMovement: false,
-        blocksCombatAim: false,
-      });
+      return emit({ action: 'melee' });
     }
 
     // === BAND 4: CRITICAL / LETHAL RANGE (DangerScore >= T_crit) ===
-    // Step 1: Zero-tick Totem already enforced above via LethalPopCheck
-    // Step 2: Only pot/disengage when actually low HP (<= 11.5) or extreme lethal spike (danger >= tCrit + 0.30)
-    const urgentBand4Heal = hp <= 11.5 || dangerScore >= tCrit + 0.30;
+    // Step 1: Zero-tick Totem already enforced above via LethalPopCheck.
+    // Finish an immediate low-HP kill if winning and not in single-hit lethal pop danger.
+    if (isWinningTrade && hp > 6.5 && ctx.targetLowHp && dist < 3.0 && !singleHitLethal) {
+      return emit({ action: 'melee' });
+    }
+
+    const urgentBand4Heal = hp <= 12.0 || dangerScore >= tCrit + 0.25 || singleHitLethal;
     if (!urgentBand4Heal) {
-      return this.publishMetrics({
-        dangerScore,
-        tCrit,
-        band,
-        lethalPopCheck,
-        effectiveSurvivalBuffer,
-        incomingBurstRisk,
-        recentPressure,
-        maxSingleHitBurst,
-        absorption,
-        armorToughnessFactor: armor.armorToughnessFactor,
-        regenBonus,
-        effectiveShieldBuffer,
-        shieldDisabled: shieldOnCooldown,
-        inv,
-        enemyHoldingAxe,
-        action: 'melee',
-        wantsDisengage: false,
-        forceFlyoutDisengage: false,
-        allowCobwebPlace: false,
-        blocksCombatAttack: false,
-        blocksCombatMovement: false,
-        blocksCombatAim: false,
-      });
+      return emit({ action: 'melee' });
+    }
+
+    // Cobwebbed in Band 4
+    if (botInCobweb) {
+      if (this.hooks.tryPearlEscape(ctx)) {
+        return emit({ action: 'pearl_hook' });
+      }
+      if (inv.splashPotCount > 0) {
+        this.startVectoredSplashPot(ctx, {
+          bodyBlocked: true,
+          doublePot: inv.splashPotCount >= 2 && (hp <= 7.5 || dangerScore >= tCrit + 0.25),
+        });
+        return emitPotting();
+      }
+      return emit({ action: 'melee' });
     }
 
     if (dist < 3.5) {
@@ -1656,89 +1684,15 @@ class HealingEngine {
           bodyBlocked: isCase2BodyBlocked,
           doublePot: shouldDoublePot,
         });
-        return this.publishMetrics({
-          dangerScore,
-          tCrit,
-          band,
-          lethalPopCheck,
-          effectiveSurvivalBuffer,
-          incomingBurstRisk,
-          recentPressure,
-          maxSingleHitBurst,
-          absorption,
-          armorToughnessFactor: armor.armorToughnessFactor,
-          regenBonus,
-          effectiveShieldBuffer,
-          shieldDisabled: shieldOnCooldown,
-          inv,
-          enemyHoldingAxe,
-          action: 'potting',
-          wantsDisengage: false,
-          forceFlyoutDisengage: false,
-          allowCobwebPlace: false,
-          blocksCombatAttack: true,
-          blocksCombatMovement: true,
-          blocksCombatAim: true,
-        });
+        return emitPotting();
       }
 
-      // 0 Splash Pots remaining
+      // 0 Splash Pots remaining -> Pearl stub, then cobweb / KB stall disengage until dist >= 5.0m
       if (this.hooks.tryPearlEscape(ctx)) {
-        return this.publishMetrics({
-          dangerScore,
-          tCrit,
-          band,
-          lethalPopCheck,
-          effectiveSurvivalBuffer,
-          incomingBurstRisk,
-          recentPressure,
-          maxSingleHitBurst,
-          absorption,
-          armorToughnessFactor: armor.armorToughnessFactor,
-          regenBonus,
-          effectiveShieldBuffer,
-          shieldDisabled: shieldOnCooldown,
-          inv,
-          enemyHoldingAxe,
-          action: 'pearl_hook',
-          wantsDisengage: false,
-          forceFlyoutDisengage: false,
-          allowCobwebPlace: false,
-          blocksCombatAttack: false,
-          blocksCombatMovement: false,
-          blocksCombatAim: false,
-        });
+        return emit({ action: 'pearl_hook' });
       }
 
-      // Fallback: defensive cobweb / KB sprint hit + flyout disengage to gap (latch commitment!)
-      if (inv.gapCount > 0 && !botInCobweb) {
-        this.committedToGapUntil = now + 2600;
-      }
-      const allowWeb = this.tryPlaceDefensiveCobweb(ctx);
-      return this.publishMetrics({
-        dangerScore,
-        tCrit,
-        band,
-        lethalPopCheck,
-        effectiveSurvivalBuffer,
-        incomingBurstRisk,
-        recentPressure,
-        maxSingleHitBurst,
-        absorption,
-        armorToughnessFactor: armor.armorToughnessFactor,
-        regenBonus,
-        effectiveShieldBuffer,
-        shieldDisabled: shieldOnCooldown,
-        inv,
-        enemyHoldingAxe,
-        action: 'band4_kb_stall_disengage',
-        wantsDisengage: !botInCobweb,
-        forceFlyoutDisengage: !botInCobweb && reach <= 3.05,
-        allowCobwebPlace: allowWeb,
-        blocksCombatAttack: false,
-        blocksCombatMovement: false,
-        blocksCombatAim: false,
-      });
+      return emitDisengage('band4_kb_stall_disengage', false, { commitGap: inv.gapCount > 0, tryWeb: true });
     }
 
     // dist >= 3.5m in Band 4
@@ -1748,152 +1702,23 @@ class HealingEngine {
         doublePot: false,
         followWithGap: inv.gapCount > 0,
       });
-      return this.publishMetrics({
-        dangerScore,
-        tCrit,
-        band,
-        lethalPopCheck,
-        effectiveSurvivalBuffer,
-        incomingBurstRisk,
-        recentPressure,
-        maxSingleHitBurst,
-        absorption,
-        armorToughnessFactor: armor.armorToughnessFactor,
-        regenBonus,
-        effectiveShieldBuffer,
-        shieldDisabled: shieldOnCooldown,
-        inv,
-        enemyHoldingAxe,
-        action: 'potting',
-        wantsDisengage: false,
-        forceFlyoutDisengage: false,
-        allowCobwebPlace: false,
-        blocksCombatAttack: true,
-        blocksCombatMovement: true,
-        blocksCombatAim: true,
-      });
+      return emitPotting();
     }
 
-    // dist >= 3.5m & spacing safe -> latch commitment & consume Gapple IMMEDIATELY
-    if (inv.gapCount > 0 && !botInCobweb && (now >= this.postGapCooldownUntil || hp <= 7.0)) {
-      this.committedToGapUntil = now + 2600;
-      if (dist >= 3.5 || enemyRetreating || enemyState.isEating) {
+    if (inv.gapCount > 0 && (canGapCooldown || hp <= 10.5)) {
+      if (dist >= 5.0 || enemyRetreating || enemyState.isEating) {
         if (this.beginFastGapple(ctx)) {
-          return this.publishMetrics({
-            dangerScore,
-            tCrit,
-            band,
-            lethalPopCheck,
-            effectiveSurvivalBuffer,
-            incomingBurstRisk,
-            recentPressure,
-            maxSingleHitBurst,
-            absorption,
-            armorToughnessFactor: armor.armorToughnessFactor,
-            regenBonus,
-            effectiveShieldBuffer,
-            shieldDisabled: shieldOnCooldown,
-            inv,
-            enemyHoldingAxe,
-            action: 'eating_gap',
-            wantsDisengage: true,
-            forceFlyoutDisengage: false,
-            allowCobwebPlace: false,
-            blocksCombatAttack: true,
-            blocksCombatMovement: false,
-            blocksCombatAim: false,
-          });
+          return emitEating(true);
         }
       }
-      return this.publishMetrics({
-        dangerScore,
-        tCrit,
-        band,
-        lethalPopCheck,
-        effectiveSurvivalBuffer,
-        incomingBurstRisk,
-        recentPressure,
-        maxSingleHitBurst,
-        absorption,
-        armorToughnessFactor: armor.armorToughnessFactor,
-        regenBonus,
-        effectiveShieldBuffer,
-        shieldDisabled: shieldOnCooldown,
-        inv,
-        enemyHoldingAxe,
-        action: 'band4_disengage_to_5m',
-        wantsDisengage: true,
-        forceFlyoutDisengage: false,
-        allowCobwebPlace: false,
-        blocksCombatAttack: false,
-        blocksCombatMovement: false,
-        blocksCombatAim: false,
-      });
+      return emitDisengage('band4_disengage_to_5m', false, { commitGap: true });
     }
 
-    return this.publishMetrics({
-      dangerScore,
-      tCrit,
-      band,
-      lethalPopCheck,
-      effectiveSurvivalBuffer,
-      incomingBurstRisk,
-      recentPressure,
-      maxSingleHitBurst,
-      absorption,
-      armorToughnessFactor: armor.armorToughnessFactor,
-      regenBonus,
-      effectiveShieldBuffer,
-      shieldDisabled: shieldOnCooldown,
-      inv,
-      enemyHoldingAxe,
-      action: 'melee',
-      wantsDisengage: false,
-      forceFlyoutDisengage: false,
-      allowCobwebPlace: false,
-      blocksCombatAttack: false,
-      blocksCombatMovement: false,
-      blocksCombatAim: false,
-    });
-  }
-
-  tryPlaceDefensiveCobweb(ctx) {
-    const now = ctx.now || Date.now();
-    if (now < this.cobwebPlaceCooldownUntil || !ctx.botPos || !ctx.targetPos) return false;
-    if (ctx.distance < 2.2 || ctx.distance > 4.2 || ctx.botInCobweb || ctx.targetInCobweb) return false;
-    const webItem = this.bot?.inventory?.items?.().find((i) => i.name === 'cobweb');
-    if (!webItem || webItem.slot < 36 || webItem.slot > 44) return false;
-
-    const mid = ctx.botPos.plus(ctx.targetPos).scaled(0.5);
-    const groundPos = mid.floored().offset(0, -1, 0);
-    const groundBlock = this.bot.blockAt?.(groundPos);
-    const targetAirBlock = this.bot.blockAt?.(mid.floored());
-    if (!groundBlock || groundBlock.boundingBox !== 'block' || !targetAirBlock || targetAirBlock.name !== 'air') {
-      return false;
-    }
-
-    this.cobwebPlaceCooldownUntil = now + 2200;
-    const prevSlot = typeof this.bot.quickBarSlot === 'number' ? this.bot.quickBarSlot : 0;
-    try {
-      this.bot.setQuickBarSlot(webItem.slot - 36);
-      const { Vec3 } = require('vec3');
-      if (typeof this.bot.spectra?.place === 'function') {
-        Promise.resolve(this.bot.spectra.place(groundBlock.position, new Vec3(0, 1, 0), { item: webItem }))
-          .catch(() => {})
-          .finally(() => {
-            try { this.bot.setQuickBarSlot(prevSlot); } catch (_) {}
-          });
-        return true;
-      }
-      this.bot.setQuickBarSlot(prevSlot);
-    } catch (_) {
-      try { this.bot.setQuickBarSlot(prevSlot); } catch (_) {}
-    }
-    return false;
+    return emit({ action: 'melee' });
   }
 
   publishMetrics(data) {
-    const now = Date.now();
+    const now = data.now || Date.now();
     const inv = data.inv || {};
     this.metrics = {
       dangerScore: Number((data.dangerScore || 0).toFixed(3)),
@@ -1913,7 +1738,13 @@ class HealingEngine {
       totemCount: inv.totemCount || 0,
       gapCount: inv.gapCount || 0,
       enemyHoldingAxe: Boolean(data.enemyHoldingAxe),
+      isWinningTrade: Boolean(data.isWinningTrade),
       action: data.action || 'melee',
+      escapeYaw: typeof data.escapeYaw === 'number' ? data.escapeYaw : null,
+      eatRunningAway: Boolean(data.eatRunningAway),
+      wantPreDisengageHit: Boolean(data.wantPreDisengageHit),
+      waitingForKbDisengage: Boolean(data.waitingForKbDisengage),
+      kbBoostActive: Boolean(data.kbBoostActive),
       wantsDisengage: Boolean(data.wantsDisengage),
       forceFlyoutDisengage: Boolean(data.forceFlyoutDisengage),
       allowCobwebPlace: Boolean(data.allowCobwebPlace),
