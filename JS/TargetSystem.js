@@ -26,7 +26,7 @@ class TargetSystem {
     this.lastFfaRefreshAt = 0;
     this.currentTarget = '';
     this.lastSwitchAt = 0;
-    this.switchCooldownMs = 400;
+    this.switchCooldownMs = 300;
 
     /**
      * @type {Map<string, {
@@ -494,14 +494,15 @@ class TargetSystem {
       score += Math.min(90, stat.damageTaken * 2.2) + recentDmgBonus;
 
       // 3. Finish-off priority (reduce 1vN -> 1v(N-1) as fast as possible!)
-      if (hp <= 6) score += 75;
-      else if (hp <= 10) score += 35;
+      if (hp <= 6.5) score += dist <= 4.2 ? 95 : 70;
+      else if (hp <= 10.5) score += 38;
       score += Math.min(35, stat.damageDealt * 0.8);
 
       // 4. Continuity / hysteresis (avoid breaking an active combo unless flanked closely)
       if (username === this.currentTarget) {
         const activeComboHold = comboStreak >= 1 && dist <= 3.2 && now - stat.lastHitByMeAt < 1200;
-        score += activeComboHold ? 65 : (comboStreak >= 1 && dist <= 3.3 ? 42 : 16);
+        const lowHpLock = hp <= 6.5 && dist <= 3.8 ? 35 : 0;
+        score += (activeComboHold ? 65 : (comboStreak >= 1 && dist <= 3.3 ? 42 : 16)) + lowHpLock;
         currentScore = score;
       }
 
@@ -515,13 +516,22 @@ class TargetSystem {
       return this.currentTarget || this.targets[0];
     }
 
+    const curDist = this.currentTarget && this.bot.players[this.currentTarget]?.entity?.position
+      ? botPos.distanceTo(this.bot.players[this.currentTarget].entity.position)
+      : Infinity;
+    const bestDist = this.bot.players[bestUsername]?.entity?.position
+      ? botPos.distanceTo(this.bot.players[bestUsername].entity.position)
+      : Infinity;
+    const urgentFlankSwitch = curDist > 4.2 && bestDist <= 2.8;
+    const effectiveCooldown = urgentFlankSwitch ? 200 : this.switchCooldownMs;
+
     if (
       force ||
       !this.currentTarget ||
       !this.bot.players[this.currentTarget]?.entity ||
       (bestUsername !== this.currentTarget &&
-        now - this.lastSwitchAt >= this.switchCooldownMs &&
-        bestScore > currentScore + 25)
+        now - this.lastSwitchAt >= effectiveCooldown &&
+        bestScore > currentScore + (urgentFlankSwitch ? 15 : 25))
     ) {
       this.currentTarget = bestUsername;
       this.lastSwitchAt = now;

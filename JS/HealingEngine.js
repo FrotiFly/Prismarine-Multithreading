@@ -299,7 +299,19 @@ class HealingEngine {
     }
   }
 
+  hasAnyHealingItems(inv = null) {
+    const counts = inv || this.getInventoryCounts();
+    return (counts.gapCount || 0) > 0 || (counts.splashPotCount || 0) > 0;
+  }
+
   notifyBotHurt(now = Date.now()) {
+    if (!this.hasAnyHealingItems()) {
+      this.kbWaitActive = false;
+      this.kbBoostUntil = 0;
+      this.committedToGapUntil = 0;
+      this.committedToGapStartedAt = 0;
+      return;
+    }
     if (this.kbWaitActive || (this.committedToGapUntil > now && this.phase === 'IDLE')) {
       this.kbWaitActive = false;
       this.kbBoostUntil = Math.max(this.kbBoostUntil, now + 480);
@@ -315,6 +327,9 @@ class HealingEngine {
   }
 
   shouldSuppressJumpReset(now = Date.now()) {
+    if (!this.hasAnyHealingItems()) {
+      return false;
+    }
     return Boolean(
       this.kbWaitActive ||
       now < this.kbBoostUntil ||
@@ -1232,6 +1247,56 @@ class HealingEngine {
       this.kbWaitActive = Boolean(overrides.waitingForKbDisengage);
       return this.publishMetrics({ ...base, ...overrides });
     };
+
+    // Disable healing system completely when no healing items (gaps or splash pots) remain:
+    // never disengage, wait for KB, suppress jump resets, or block melee attacks/movement.
+    if (!this.hasAnyHealingItems(inv)) {
+      if (this.phase === 'EATING_GAP') {
+        const eatElapsedMs = now - this.eatStartedAt;
+        const curAbs = this.getBotAbsorption();
+        const curSlotCount = this.eatSlotIndex >= 0 ? this.getTotalGapCountInSlot(this.eatSlotIndex) : 0;
+        const justConsumedLastGap =
+          (this.serverFinishedUseAt >= this.eatStartedAt && eatElapsedMs >= 1100) ||
+          (this.serverMetadataStopAt >= this.eatStartedAt && eatElapsedMs >= 1350) ||
+          (curAbs > this.eatStartAbsorption + 0.05 && eatElapsedMs >= 1100) ||
+          (this.eatSlotIndex >= 0 && this.eatStartGapCount > 0 && curSlotCount < this.eatStartGapCount && eatElapsedMs >= 1150);
+        if (justConsumedLastGap) {
+          this.completeGapZeroTick(now);
+        } else {
+          this.cancelGap('no_healing_left');
+        }
+      }
+      if (this.potPhase !== 'IDLE') {
+        this.finishPotSequence(now);
+      }
+      this.pendingCobweb = null;
+      this.kbWaitActive = false;
+      this.kbBoostUntil = 0;
+      this.committedToGapUntil = 0;
+      this.committedToGapStartedAt = 0;
+      this.lastEscapeYaw = null;
+      this.eatEscapeYaw = null;
+      this.gapPunishUntil = 0;
+      this.gapPunishStartedAt = 0;
+      this.gapPunishLastSeenEatingAt = 0;
+      this.gapPunishCrits = 0;
+      this.gapPunishNeedsSprint = false;
+      this.gapPunishReadyToEatUntil = 0;
+      return emit({
+        action: 'melee',
+        escapeYaw: null,
+        eatRunningAway: false,
+        wantPreDisengageHit: false,
+        waitingForKbDisengage: false,
+        kbBoostActive: false,
+        wantsDisengage: false,
+        forceFlyoutDisengage: false,
+        allowCobwebPlace: false,
+        blocksCombatAttack: false,
+        blocksCombatMovement: false,
+        blocksCombatAim: false,
+      });
+    }
     const emitPotting = () =>
       emit({
         action: 'potting',

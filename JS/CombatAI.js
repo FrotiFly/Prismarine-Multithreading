@@ -93,6 +93,7 @@ class CombatAI {
     this.lastFlyoutHadCrit = false;
     this.quickComboUntil = 0;
     this.quickComboStartHits = 0;
+    this.quickComboTargetHits = 1;
     this.spacingResetUntil = 0;
     this.lastSpacingResetAt = 0;
 
@@ -186,6 +187,7 @@ class CombatAI {
     this.lastFlyoutHadCrit = false;
     this.quickComboUntil = 0;
     this.quickComboStartHits = 0;
+    this.quickComboTargetHits = 1;
     this.spacingResetUntil = 0;
     this.lastSpacingResetAt = 0;
     this.trackedTargetName = '';
@@ -817,11 +819,17 @@ class CombatAI {
       desiredComboHits = Math.max(desiredComboHits, 2);
     }
 
-    // Hurt bot against healthy enemy -> stay slightly disciplined, otherwise press 1-hit into relentless multi-crit chains
+    // On high ping, mix 1-hit Sprint->Crit chains with 2-hit outer-edge (2.45-3.05m) rising air stacks
+    if (ctx.isHighPing && (effectiveTargetHp > 8 || (ctx.reachDist ?? 99) <= 2.95)) {
+      const canExtendStack = Boolean(ctx.targetAirborne && !ctx.targetFalling && reachNow >= 2.45 && this.tempoMixupPhase === 0);
+      desiredComboHits = Math.max(desiredComboHits, canExtendStack ? 2 : 1);
+    }
+
+    // Hurt bot against healthy enemy -> stay slightly disciplined, otherwise press into multi-crit / stack chains
     if ((this.bot.health ?? 20) <= 8 && effectiveTargetHp >= 14) {
       desiredComboHits = Math.max(1, desiredComboHits);
       desiredCritChain = critSuppressed ? 1 : 2;
-    } else if (effectiveTargetHp <= 12 && (this.bot.health ?? 20) >= 11 && !critSuppressed) {
+    } else if (effectiveTargetHp <= 12 && (this.bot.health ?? 20) >= 11 && !critSuppressed && !ctx.isHighPing) {
       desiredComboHits = 1;
       desiredCritChain = 6;
     }
@@ -914,9 +922,9 @@ class CombatAI {
     const hm = this.combat.healing?.metrics || null;
 
     const targetPing = this.bot.players[this.combat.targetUsername]?.ping || 0;
-    const botPing = this.bot.player?.ping || 0;
+    const botPing = Math.max(this.bot.player?.ping || 0, this.bot.players?.[this.bot.username]?.ping || 0);
     const combinedPing = targetPing + botPing;
-    const isHighPing = combinedPing >= 110;
+    const isHighPing = combinedPing >= 100 || botPing >= 65;
 
     this.observeOpponentPhysics({ ...ctx, isHighPing });
 
@@ -1033,79 +1041,67 @@ class CombatAI {
       reach <= 4.10 &&
       this.combat.consecutiveHitsLanded === 0;
 
-    // === 4-STATE HT1 SWORD STATE MACHINE (with Crisp Flyout-Crit & Out-of-Reach Lunge Uppercut Reset) ===
+    // === 4-STATE KYLAS-STYLE SWORD STATE MACHINE (Grounded Neutral -> Combo/Crit Trade -> Clean Hit-First Flyout -> Fast Re-Agro) ===
     this.spacingResetUntil = 0;
     const prevSwordState = this.swordState;
 
-    const losingFlyout =
-      (this.combat.consecutiveHitsTaken >= 3 && ctx.cooldownProgress < 0.70 && !ctx.inJumpResetArc) ||
-      (this.combat.consecutiveHitsTaken >= 2 &&
-        !ctx.inJumpResetArc &&
-        ctx.cooldownProgress < 0.68 &&
-        now - this.combat.lastJumpResetAt < 450) ||
-      (this.combat.consecutiveHitsTaken >= 1 &&
-        now - this.combat.lastHitLandedOnTarget < 140 &&
-        hpLead <= -2 &&
-        botHp <= 12 &&
-        !enemyOnCooldown &&
-        reach <= 2.40);
+    // Hit-Before-Flyout rule: if our sword is ready (>=84.6%) in reach, strike first to strip enemy momentum before backing out!
+    const readyToHitBeforeFlyout = Boolean(
+      reach <= 3.00 &&
+      ctx.swordAdvantageReady &&
+      ctx.hurtClear
+    );
 
-    // Perfect Flyout Opening: enemy hits us off-cooldown & can't follow up cleanly -> strafe-flyout crit or fly past reach -> lunge uppercut!
+    const losingFlyout =
+      !readyToHitBeforeFlyout &&
+      ((this.combat.consecutiveHitsTaken >= 2 &&
+        !ctx.inJumpResetArc &&
+        ctx.cooldownProgress < 0.74 &&
+        !ctx.backWallBlocked) ||
+        (this.combat.consecutiveHitsTaken >= 1 &&
+          (!ctx.inJumpResetArc || ctx.cooldownProgress < 0.56) &&
+          ctx.targetAirborne &&
+          ctx.targetAimingAtMe &&
+          enemyReadyToSwing &&
+          ctx.cooldownProgress < 0.68 &&
+          !ctx.backWallBlocked) ||
+        (this.combat.consecutiveHitsTaken >= 1 &&
+          now - this.combat.lastHitLandedOnTarget < 140 &&
+          hpLead <= -2 &&
+          botHp <= 12 &&
+          !enemyOnCooldown &&
+          reach <= 2.40));
+
+    // Clean Flyout Opening: took a hit off-cooldown and enemy isn't stunned/exposed -> exit cleanly to ~3.4m, then snap right back in
     const perfectFlyoutOpening = Boolean(
+      !readyToHitBeforeFlyout &&
       !ctx.backWallBlocked &&
       !hitOutOfRangeRebound &&
       !targetEatingOrUsing &&
       !ctx.inJumpResetArc &&
       this.combat.consecutiveHitsLanded === 0 &&
       this.combat.consecutiveHitsTaken >= 1 &&
-      now - this.combat.lastHurtAt < 230 &&
-      reach >= 1.65 &&
-      reach <= 2.88 &&
-      ctx.cooldownProgress >= 0.24 &&
-      ctx.cooldownProgress <= 0.78 &&
-      (enemyOnCooldown || enemyCooldownProgress < 0.78 || !ctx.targetAimingAtMe)
+      now - this.combat.lastHurtAt < 340 &&
+      reach >= 1.45 &&
+      reach <= 2.90 &&
+      ctx.cooldownProgress >= 0.18 &&
+      ctx.cooldownProgress <= 0.72 &&
+      (enemyOnCooldown || enemyCooldownProgress < 0.78 || !ctx.targetAimingAtMe || ctx.targetAirborne)
     );
 
     const critSuppressed = now < this.critSuppressionUntil;
-
-    // Positive Airborne Flyout: only when genuinely ahead/unhurt in the air & ready to land the flyout crit without aborting active combos or D-crits!
-    const isPositiveNow = Boolean(
-      (this.combat.consecutiveHitsTaken === 0 && !ctx.recentlyHit) &&
-      ((this.combat.recentTradeBalance || 0) >= 1 ||
-        hpLead >= 2 ||
-        this.combat.consecutiveHitsLanded >= 2)
-    );
     const confirmedLowHpFinish = Boolean(this.serverReportsHealth && targetHp <= 6.0);
-    const positiveAirFlyout = Boolean(
-      !ctx.backWallBlocked &&
-      !critSuppressed &&
-      !hitOutOfRangeRebound &&
-      !targetEatingOrUsing &&
-      !ctx.targetInCobweb &&
-      !ctx.botOnGround &&
-      !ctx.inJumpResetArc &&
-      this.combat.dCritChainCount === 0 &&
-      enemyReadyToSwing &&
-      ctx.targetAimingAtMe &&
-      reach <= 2.35 &&
-      botHp <= 13 &&
-      isPositiveNow &&
-      reach >= 1.45 &&
-      ctx.cooldownProgress >= 0.56 &&
-      ctx.botVelY <= 0.12
-    );
 
-    // Arm crisp Flyout on losing trades, Perfect Flyout openings, OR positive airborne flyouts
-    const flyoutRearmCooldownMs = positiveAirFlyout ? 750 : 1150;
+    // Never force a defensive flyout when winning/unhurt — keep relentless agro!
     const canArmFlyout =
-      now - this.flyoutStartedAt >= flyoutRearmCooldownMs &&
+      now - this.flyoutStartedAt >= 1050 &&
       !targetRetreating &&
       !targetFacingAway &&
       !confirmedLowHpFinish &&
       !ctx.targetInCobweb &&
       (!crowd.isSurrounded || losingFlyout || perfectFlyoutOpening) &&
-      reach <= 2.94 &&
-      (losingFlyout || perfectFlyoutOpening || positiveAirFlyout);
+      reach <= 2.90 &&
+      (losingFlyout || perfectFlyoutOpening);
 
     const healForceFlyout = Boolean(
       hm?.forceFlyoutDisengage &&
@@ -1116,7 +1112,7 @@ class CombatAI {
 
     if (canArmFlyout || healForceFlyout) {
       this.flyoutStartedAt = now;
-      this.flyoutUntil = now + (healForceFlyout ? 280 : (positiveAirFlyout ? 330 : 290));
+      this.flyoutUntil = now + (healForceFlyout ? 280 : 250);
       this.lastFlyoutHadCrit = false;
     }
 
@@ -1128,18 +1124,21 @@ class CombatAI {
       ctx.isFallingForCrit &&
       reach <= 2.98 &&
       ctx.cooldownProgress >= 0.65 &&
-      now - this.flyoutStartedAt < 410
+      now - this.flyoutStartedAt < 380
     ) {
-      this.flyoutUntil = Math.max(this.flyoutUntil, now + 80);
+      this.flyoutUntil = Math.max(this.flyoutUntil, now + 75);
     }
 
+    // Snap back into W+Sprint agro as soon as spacing clears (>3.30), grounded weapon is ready in reach, or opponent backs/recovers
     if (
       now < this.flyoutUntil &&
-      (reach >= 3.12 ||
-        (targetRetreating && reach >= 2.75) ||
+      (reach >= 3.30 ||
+        (targetRetreating && reach >= 2.65) ||
         targetFacingAway ||
         confirmedLowHpFinish ||
-        (!this.lastFlyoutHadCrit && ctx.cooldownProgress >= 0.92 && reach > 3.00))
+        (ctx.botOnGround && ctx.cooldownProgress >= 0.84 && ctx.hurtClear && reach <= 2.95 && !ctx.isFallingForCrit) ||
+        (enemyOnCooldown && ctx.cooldownProgress >= 0.68 && reach >= 2.85) ||
+        (!this.lastFlyoutHadCrit && ctx.cooldownProgress >= 0.90 && reach > 3.00))
     ) {
       this.flyoutUntil = 0;
     }
@@ -1161,7 +1160,7 @@ class CombatAI {
     } else if (
       ctx.inJumpResetArc ||
       ctx.deflectArmed ||
-      (now - this.combat.lastHurtAt < 550 && reach <= 3.02 && !hitOutOfRangeRebound) ||
+      (now - this.combat.lastHurtAt < 500 && reach <= 3.02 && !hitOutOfRangeRebound) ||
       (reach <= 3.00 &&
         targetApproaching &&
         ctx.targetAimingAtMe &&
@@ -1177,11 +1176,41 @@ class CombatAI {
     this.swordState = swordState;
 
     const dCritChainCount = this.combat.dCritChainCount || 0;
-    const { desiredComboHits, desiredCritChain } = this.getDynamicCycleTargets(ctx, targetHp);
+    const { desiredComboHits, desiredCritChain } = this.getDynamicCycleTargets(
+      { ...ctx, isHighPing, combinedPing },
+      targetHp
+    );
     const winningTrade =
       this.combat.consecutiveHitsLanded >= 1 ||
       (this.combat.recentTradeBalance || 0) >= 1 ||
       (hpLead >= 2 && this.combat.consecutiveHitsTaken === 0);
+
+    // High-Ping Hit Stacking (§7.1-7.2): keep grounded forward W+Sprint pressure while server KB is delayed
+    const useHighPingHitStack = Boolean(
+      isHighPing &&
+      ctx.botOnGround &&
+      !ctx.recentlyHit &&
+      !targetEatingOrUsing &&
+      !ctx.targetShielding &&
+      reach <= 3.30 &&
+      (this.combat.consecutiveHitsLanded >= 1 ||
+        swordState === 'TRADE_EXCHANGE' ||
+        targetHasMomentum ||
+        ctx.targetApproaching)
+    );
+    // Hold grounded stack ONLY for 1 extra outer-edge air-stack hit when enemy is rising/airborne mid-combo at >= 2.45m
+    const stackHoldBeforeCrit = Boolean(
+      useHighPingHitStack &&
+      desiredComboHits >= 2 &&
+      this.combat.consecutiveHitsLanded === 1 &&
+      ctx.targetAirborne &&
+      !ctx.targetFalling &&
+      !enemyOnCooldown &&
+      !targetRetreating &&
+      !targetFacingAway &&
+      reach >= 2.45 &&
+      reach <= 2.95
+    );
 
     const canInstantLethalTap = Boolean(
       this.serverReportsHealth &&
@@ -1197,51 +1226,87 @@ class CombatAI {
     const fastTradePerf = this.getBucketPerf('fast_trade');
     const delayPerf = this.getBucketPerf('delayed_combo');
 
-    // Genuine crit openings: eating/cobweb/turned, whiffed, deflect-punish, combo hit into crit,
-    // or breaking sprint-hit / mirror stalemates when enemy is on cooldown / off-angle!
+    // Grounded sprinting threat: never blind-jump into a ready, approaching, grounded crosshair (gives them free Rising KB!)
+    const groundedEnemyThreat = Boolean(
+      ctx.botOnGround &&
+      this.combat.consecutiveHitsLanded === 0 &&
+      ctx.targetOnGround &&
+      targetApproaching &&
+      targetHasMomentum &&
+      ctx.targetAimingAtMe &&
+      enemyCooldownProgress >= 0.72 &&
+      reach >= 1.75
+    );
+
+    // Genuine Kylaz crit openings: mix Sprint->Crit, QZ counter-crits, and aggressive trade crits without blind jumping at ready defleters!
     const breakStalemateCrit = Boolean(
       !critSuppressed &&
-      (this.combat.sprintHitsSinceCrit >= 1 || (mirrorActive && this.tempoMixupPhase === 2)) &&
-      reach >= 1.40 &&
-      reach <= 3.15 &&
-      (enemyOnCooldown || enemyCooldownProgress < 0.84 || !ctx.targetAimingAtMe || targetRetreating)
+      !groundedEnemyThreat &&
+      (this.combat.sprintHitsSinceCrit >= 1 || (mirrorActive && this.tempoMixupPhase === 2) || (this.combat.tradeCritsLanded === 0 && this.tempoMixupPhase !== 1 && hpLead <= 2)) &&
+      reach >= 1.50 &&
+      reach <= 3.08 &&
+      (enemyOnCooldown || enemyCooldownProgress < 0.80 || !ctx.targetAimingAtMe || targetRetreating || (ctx.targetAirborne && (this.combat.consecutiveHitsLanded >= 1 || enemyCooldownProgress < 0.84)))
     );
-    // Safe crit opener when opponent is off-angle, retreating, airborne, or recovering (avoid blind rising-KB jumps into a ready crosshair)
     const highPingCritInit = Boolean(
       !critSuppressed &&
+      !groundedEnemyThreat &&
       this.combat.consecutiveHitsLanded === 0 &&
-      this.combat.consecutiveHitsTaken === 0 &&
+      this.combat.consecutiveHitsTaken <= 1 &&
       !hitOutOfRangeRebound &&
-      reach >= 1.45 &&
-      reach <= 3.10 &&
-      (!ctx.targetAimingAtMe || enemyOnCooldown || enemyCooldownProgress < 0.84 || targetRetreating || (!ctx.targetOnGround && reach >= 1.95))
+      ctx.cooldownProgress < 0.68 &&
+      reach >= 1.55 &&
+      reach <= 3.08 &&
+      (!ctx.targetAimingAtMe || enemyOnCooldown || enemyCooldownProgress < 0.80 || targetRetreating)
     );
     const critChainActive = Boolean(
       !critSuppressed &&
       this.combat.doubleCritReady &&
       dCritChainCount < desiredCritChain &&
-      (enemyOnCooldown || !ctx.targetAimingAtMe || this.combat.consecutiveHitsLanded >= 1 || ctx.targetAirborne || targetRetreating || reach <= 2.55)
+      (enemyOnCooldown || !ctx.targetAimingAtMe || this.combat.consecutiveHitsLanded >= 1 || ctx.targetAirborne || targetRetreating || (reach <= 2.45 && !groundedEnemyThreat))
     );
     const hitAgeMs = now - this.combat.lastHitLandedOnTarget;
-    const simultaneousTradeRisk = this.combat.consecutiveHitsLanded === 1 && hitAgeMs < 115 && enemyCooldownProgress >= 0.86;
     const comboToCritReady = Boolean(
       (!critSuppressed || this.combat.consecutiveHitsLanded >= 2) &&
-      !simultaneousTradeRisk &&
-      (kbWindowActive || hitAgeMs < 900) &&
+      (kbWindowActive || hitAgeMs < 950) &&
       this.combat.consecutiveHitsLanded >= desiredComboHits &&
-      (enemyOnCooldown || !ctx.targetAimingAtMe || targetBackingInCombo || targetRetreating || ctx.targetAirborne || winningTrade || (ctx.targetRising && enemyCooldownProgress < 0.90))
+      (enemyOnCooldown || !ctx.targetAimingAtMe || targetBackingInCombo || targetRetreating || ctx.targetAirborne || winningTrade || hitAgeMs < 380)
+    );
+    // Anti-P-Crit Pass-Through Opening: opponent jumps in forward at close-mid range while we have sprint speed & off-cd
+    const enemyPCritDiving = Boolean(
+      !critSuppressed &&
+      !ctx.recentlyHit &&
+      !ctx.targetRetreating &&
+      ctx.targetAirborne &&
+      targetApproaching &&
+      ctx.targetAimingAtMe &&
+      (reach >= 1.10 || !ctx.botOnGround) &&
+      reach <= 2.75 &&
+      ctx.cooldownProgress < 0.62 &&
+      (hasFullMomentum || (ctx.sprintRampMs || 0) >= 65 || !ctx.botOnGround) &&
+      (hitAgeMs < 950 || this.combat.consecutiveHitsLanded >= 1 || this.opponentCritAttempts >= 1 || this.combat.consecutiveHitsTaken >= 1)
+    );
+    const enemyLungingAtMeGrounded = Boolean(
+      ctx.botOnGround &&
+      ctx.targetAirborne &&
+      ctx.targetAimingAtMe &&
+      enemyReadyToSwing &&
+      !targetRetreating &&
+      !enemyPCritDiving &&
+      (ctx.cooldownProgress >= 0.68 || (this.combat.consecutiveHitsLanded === 0 && reach <= 3.15))
     );
     const safeToJumpCrit =
-      targetEatingOrUsing ||
-      ctx.targetInCobweb ||
-      targetFacingAway ||
-      (opponentWhiffedRecently && enemyCooldownProgress < 0.88) ||
-      (deflectPunishActive && enemyCooldownProgress < 0.90) ||
-      breakStalemateCrit ||
-      highPingCritInit ||
-      critChainActive ||
-      (targetVulnerable && (enemyOnCooldown || !ctx.targetAimingAtMe || hpLead >= 3)) ||
-      comboToCritReady;
+      !enemyLungingAtMeGrounded &&
+      (targetEatingOrUsing ||
+        ctx.targetInCobweb ||
+        targetFacingAway ||
+        enemyPCritDiving ||
+        (opponentWhiffedRecently && enemyCooldownProgress < 0.86) ||
+        (deflectPunishActive && enemyCooldownProgress < 0.90) ||
+        breakStalemateCrit ||
+        highPingCritInit ||
+        critChainActive ||
+        (targetVulnerable && (enemyOnCooldown || !ctx.targetAimingAtMe || hpLead >= 3)) ||
+        comboToCritReady);
 
     let mode = 'combo';
     let allowHitSelect = false;
@@ -1288,15 +1353,16 @@ class CombatAI {
     let actionTag = 'combo_sprint';
 
     const quickComboHits = Math.max(0, this.combat.consecutiveHitsLanded - (this.quickComboStartHits || 0));
+    const quickComboGoal = Math.max(1, this.quickComboTargetHits || 1);
     const inQuickCombo = Boolean(
       now < this.quickComboUntil &&
-      quickComboHits < 1 &&
+      quickComboHits < quickComboGoal &&
       !ctx.recentlyHit &&
-      reach <= 3.20 &&
+      reach <= 3.25 &&
       !targetEatingOrUsing &&
       (!ctx.targetShielding || shieldDisabled)
     );
-    if (now < this.quickComboUntil && (quickComboHits >= 1 || ctx.recentlyHit)) {
+    if (now < this.quickComboUntil && (quickComboHits >= quickComboGoal || ctx.recentlyHit)) {
       this.quickComboUntil = 0;
     }
 
@@ -1368,14 +1434,14 @@ class CombatAI {
       useStrafe = false;
       actionTag = 'flyout_lunge_uppercut';
     } else if (inQuickCombo) {
-      // Quick 1-2 hit 84.6% Sprint/S-Tap Combo immediately after landing Lunge Uppercut Crit -> cycles back to D-Crit spam!
+      // Quick 1-2 hit 84.6% Sprint Combo right out of a D-Crit / Backstab -> bounces straight back into D-Crit spam!
       mode = 'combo';
       useStraightLine = true;
-      useStrafe = reach < 1.85 && ctx.cooldownProgress < 0.62;
+      useStrafe = reach < 1.80 && ctx.cooldownProgress < 0.56 && !targetFacingAway;
       useInsaneSpacing = true;
       useMaxComboSpacing = true;
-      preferSTapReset = reach <= 2.45 && !targetRetreating && !targetFacingAway;
-      usePickHit = reach >= 2.55 && reach <= 3.00;
+      preferSTapReset = reach <= 2.20 && !targetRetreating && !targetFacingAway;
+      usePickHit = reach >= 2.35 && reach <= 3.05;
       actionTag = 'quick_combo';
     } else if (
       // Fast Agro Crit Spam & Punish: eat/pot/bow, cobweb, still, cornered (safe), low-HP push, or turned away
@@ -1393,11 +1459,7 @@ class CombatAI {
       ) &&
       (!ctx.botOnGround ||
         ((reach >= 1.25 || targetEatingOrUsing || ctx.targetInCobweb || targetFacingAway) &&
-          (ctx.cooldownProgress < 0.88 ||
-            targetEatingOrUsing ||
-            ctx.targetInCobweb ||
-            targetFacingAway ||
-            (enemyOnCooldown && reach <= 2.65)))) &&
+          ctx.cooldownProgress < 0.74)) &&
       !ctx.recentlyHit
     ) {
       const chasing = targetActivelyRunning || (targetRetreating && ctx.distance > 2.85);
@@ -1423,99 +1485,21 @@ class CombatAI {
       useStrafe = false;
       actionTag = 'combo_sprint';
     } else if (
-      // Three-Blocker (3-block edge spacing):
-      // - Neutral: hold 2.95-3.30 reach edge so enemy whiffs outside 3.00! (Never back up at <2.95 while neutral.)
-      // - Mid-combo: surf 2.68-3.12 boundary after our KB settles (>=160ms) to milk 3-block combos & dura!
-      this.combat.hasTechnique('threeBlocker') &&
-      ctx.botOnGround &&
-      !ctx.inJumpResetArc &&
-      !confirmedLowHpFinish &&
-      !targetEatingOrUsing &&
-      !targetRetreating &&
-      !targetActivelyRunning &&
-      !targetFacingAway &&
-      !deflectPunishActive &&
-      ctx.cooldownProgress < 0.72 &&
-      ((this.combat.consecutiveHitsLanded === 0 &&
-        reach >= 2.95 &&
-        reach <= 3.30 &&
-        ((opponentJumpingEarly && ctx.cooldownProgress < 0.70) ||
-          (ctx.targetApproaching && ctx.targetAimingAtMe && enemyReadyToSwing))) ||
-        (critSuppressed &&
-          this.combat.consecutiveHitsLanded >= 1 &&
-          !ctx.recentlyHit &&
-          now - this.combat.lastHitLandedOnTarget >= 160 &&
-          reach >= 2.68 &&
-          reach <= 3.12 &&
-          ctx.cooldownProgress < 0.70)) &&
-      (now < this.combat.threeBlockerUntil || now - this.lastThreeBlockerArmAt > 480)
-    ) {
-      mode = 'deflect';
-      if (now >= this.combat.threeBlockerUntil) {
-        useThreeBlocker = true;
-        this.lastThreeBlockerArmAt = now;
-      }
-      useStraightLine = true;
-      useStrafe = false;
-      actionTag = 'three_blocker';
-    } else if (
-      // D-Crit / Double-Crit / Backstab / Strafe D-Crit / Hop-Crit chain engine
-      this.combat.hasTechnique('doubleCrit') &&
-      (!critSuppressed || comboToCritReady || critChainActive) &&
-      (reach >= 1.25 || !ctx.botOnGround) &&
-      reach <= 3.25 &&
-      dCritChainCount < desiredCritChain &&
-      (this.combat.critsSinceSprintHit < desiredCritChain || !ctx.botOnGround || targetFacingAway) &&
-      (!ctx.botOnGround ||
-        ((ctx.cooldownProgress >= (critChainActive || comboToCritReady ? 0.18 : 0.22) ||
-          targetEatingOrUsing ||
-          ctx.targetInCobweb ||
-          targetFacingAway ||
-          deflectPunishActive) &&
-          (ctx.cooldownProgress <
-            ((enemyOnCooldown || !ctx.targetAimingAtMe || critChainActive || targetRetreating) ? 0.84 : 0.72) ||
-            targetEatingOrUsing ||
-            ctx.targetInCobweb ||
-            targetFacingAway ||
-            deflectPunishActive ||
-            opponentWhiffedRecently ||
-            (enemyOnCooldown && reach <= 2.65 && ctx.cooldownProgress < 0.88)))) &&
-      safeToJumpCrit &&
-      (!ctx.recentlyHit || enemyOnCooldown || critChainActive)
-    ) {
-      mode = 'doubleCrit';
-      useDCritBackStab = targetFacingAway || (!ctx.targetAimingAtMe && reach >= 1.45 && reach <= 2.25);
-      useLungeDCrit = true;
-      useSprintCrit = reach >= 2.05;
-      useHopCrit = (this.opponentJumpResetDetected || targetRetreating) && reach >= 2.30 && reach <= 3.05;
-      useCritSpam = true;
-      useStrafeDCrit = Boolean(
-        !useDCritBackStab &&
-        !targetActivelyRunning &&
-        !ctx.inJumpResetArc &&
-        reach <= 2.85 &&
-        (ctx.targetAimingAtMe || mirrorActive || isHighPing || this.combat.consecutiveHitsTaken >= 1 || dCritChainCount >= 1)
-      );
-      useStrafe = Boolean(useStrafeDCrit && !ctx.botOnGround);
-      useStraightLine = !useStrafe;
-      actionTag = useDCritBackStab
-        ? 'dcrit_backstab'
-        : useStrafeDCrit
-          ? 'strafe_dcrit'
-          : 'lunge_dcrit';
-    } else if (
-      // Falling-Crit Lunge Entry (sword gamesense.txt §6.1): sprint-jump outside 3.55m reach so we rise safely
-      // outside enemy range and enter <= 3.0m on Tick 8+ already falling for an instant 1.5x opening crit!
+      // Falling-Crit Lunge Entry (sword gamesense.txt §6.1 & §7.2): slightly tighter on high ping so we lunge into delayed-KB trades
       !critSuppressed &&
       !ctx.recentlyHit &&
       !ctx.inJumpResetArc &&
       !crowd.isOutnumbered &&
       !ctx.targetShielding &&
       ((!ctx.botOnGround && this.lastActionTag === 'lunge_crit_entry' && reach <= 5.50) ||
-        (reach >= (ctx.targetAimingAtMe && enemyReadyToSwing ? 3.55 : 3.30) &&
-          reach <= 5.50 &&
-          (hasFullMomentum || (ctx.sprintRampMs || 0) >= 90 || targetApproaching || !ctx.botOnGround) &&
-          (!ctx.botOnGround || ctx.cooldownProgress >= 0.28) &&
+        (reach >= (isHighPing
+          ? (ctx.targetAimingAtMe && enemyReadyToSwing ? 3.70 : 3.30)
+          : (ctx.targetAimingAtMe && enemyReadyToSwing ? 3.85 : 3.45)) &&
+          reach <= 5.40 &&
+          (hasFullMomentum || (ctx.sprintRampMs || 0) >= 110) &&
+          (!ctx.botOnGround || ctx.cooldownProgress >= 0.30) &&
+          (!ctx.botOnGround || ctx.cooldownProgress < (reach >= 3.45 ? 0.88 : 0.74)) &&
+          !(ctx.botOnGround && this.combat.consecutiveHitsLanded === 0 && targetApproaching && targetHasMomentum && ctx.targetAimingAtMe && enemyReadyToSwing && reach < 4.40) &&
           (targetApproaching || targetStationary || targetRetreating || enemyOnCooldown || !ctx.targetAimingAtMe)))
     ) {
       mode = 'crit';
@@ -1553,23 +1537,30 @@ class CombatAI {
       useStrafe = false;
       actionTag = 'nokb_crit';
     } else if (
-      // Deflect an incoming falling crit when grounded & neutral/losing (NEVER abort an active combo!)
-      this.combat.consecutiveHitsLanded === 0 &&
-      !ctx.holdingCombo &&
-      ctx.botOnGround &&
+      // Double-Crit / Incoming Falling Crit Reaction (§5.2): deflect with 84.6% Sprint Hit or S-Hold Crit Deflect (NEVER backsweep/weak-hit!)
       !ctx.inJumpResetArc &&
-      ctx.targetFalling &&
+      ctx.botOnGround &&
+      ctx.targetAirborne &&
       ctx.targetAimingAtMe &&
-      enemyReadyToSwing &&
       reach <= 3.18 &&
-      !deflectPunishActive
+      (ctx.targetFalling || this.opponentConsecutiveCrits >= 1 || this.combat.consecutiveHitsTaken >= 1) &&
+      (enemyReadyToSwing || ctx.targetFalling) &&
+      !(enemyPCritDiving && ctx.cooldownProgress < 0.54) &&
+      !deflectPunishActive &&
+      (this.combat.consecutiveHitsLanded === 0 || !winningTrade)
     ) {
-      if (
-        w.sHoldDeflect >= 0.50 &&
-        ctx.cooldownProgress < 0.80 &&
+      if (ctx.cooldownProgress >= 0.68) {
+        // Cooldown ready (or within ~150ms of 84.6%): stay grounded W+Sprint and knock Double-Critter out of air!
+        mode = 'combo';
+        useFastSprintInterrupt = true;
+        useStraightLine = true;
+        useStrafe = false;
+        actionTag = 'deflect_stun';
+      } else if (
+        w.sHoldDeflect >= 0.45 &&
         reach >= 1.85 &&
-        reach <= 2.85 &&
-        now - this.lastSHoldDeflectArmAt > 650
+        reach <= 2.90 &&
+        now - this.lastSHoldDeflectArmAt > 550
       ) {
         mode = 'deflect';
         useSHoldDeflect = true;
@@ -1578,16 +1569,7 @@ class CombatAI {
         useStrafe = false;
         this.deflectAttempts += 1;
         actionTag = 's_hold_deflect';
-      } else if (ctx.cooldownProgress < 0.78) {
-        mode = 'deflect';
-        useBacksweep = true;
-        useSTapDeflect = reach <= 2.05;
-        usePickHit = targetHasMomentum && reach <= 2.85;
-        useStraightLine = true;
-        useStrafe = false;
-        actionTag = 'backsweep';
       } else {
-        // Cooldown is ready while they're jumping/falling onto us: sprint-hit them out of the air!
         mode = 'combo';
         useStraightLine = true;
         useStrafe = false;
@@ -1597,16 +1579,16 @@ class CombatAI {
       ctx.inJumpResetArc &&
       reach <= 3.25
     ) {
-      // Reactive Jump Reset Arc: lock into 1.5x Punish Crit at Tick 8+ instead of flipping back to sprint hit right before landing
+      // Reactive Jump Reset Arc: lock into 1.5x Punish Crit at Tick 8+ and bounce into Double Crit!
       if (
-        ctx.cooldownProgress >= 0.20 &&
-        (enemyOnCooldown || enemyCooldownProgress < 0.96 || !ctx.targetAimingAtMe || ctx.isFallingForCrit || !targetRetreating)
+        ctx.cooldownProgress >= 0.18 &&
+        (!targetRetreating || enemyOnCooldown || ctx.isFallingForCrit || ctx.targetAirborne)
       ) {
         mode = 'doubleCrit';
         usePCrit = true;
         useNoKBCrit = true;
         useCritSpam = true;
-        useLungeDCrit = reach >= 2.20;
+        useLungeDCrit = reach >= 2.10;
         useStraightLine = true;
         useStrafe = false;
         actionTag = 'p_crit';
@@ -1622,6 +1604,7 @@ class CombatAI {
       (this.combat.pCritAvailable || deflectPunishActive) &&
       reach <= 3.15 &&
       ctx.botOnGround &&
+      ctx.cooldownProgress < 0.72 &&
       (enemyOnCooldown || enemyCooldownProgress < 0.84) &&
       this.combat.critsSinceSprintHit < 3 &&
       ((now - this.combat.lastHurtAt >= 120 && now - this.combat.lastHurtAt < 820) || deflectPunishActive)
@@ -1634,12 +1617,13 @@ class CombatAI {
       useStrafe = false;
       actionTag = deflectPunishActive ? 'deflect_punish' : 'p_crit';
     } else if (
-      // Uppercut: pop-crit when enemy jumps/rises while on cooldown or mid-combo
+      // Uppercut: pop-crit when enemy jumps/rises while off-cooldown or mid-combo (never skip an immediate escaper pick hit at edge!)
       ctx.targetRising &&
       (reach >= 1.35 || !ctx.botOnGround) &&
       reach <= 3.05 &&
       ctx.cooldownProgress >= 0.26 &&
-      ctx.cooldownProgress < 0.86 &&
+      ctx.cooldownProgress < 0.70 &&
+      !(targetRetreating && reach >= 2.55) &&
       !critSuppressed &&
       this.combat.hasTechnique('uppercut') &&
       (enemyOnCooldown || !ctx.targetAimingAtMe || (this.combat.consecutiveHitsLanded >= 1 && enemyCooldownProgress < 0.90)) &&
@@ -1653,7 +1637,55 @@ class CombatAI {
       useStrafe = false;
       actionTag = 'uppercut';
     } else if (
-      // Reverse Deflect / Losing Close Nose-to-Nose (< 1.78 reach off cooldown): brief tight sidesweep to break their lock
+      // D-Crit / Double-Crit / Pass-Through Backstab (incl. Anti-P-Crit) / Strafe D-Crit / Hop-Crit chain engine
+      this.combat.hasTechnique('doubleCrit') &&
+      (!stackHoldBeforeCrit || dCritChainCount >= 1 || enemyPCritDiving) &&
+      (!critSuppressed || comboToCritReady || critChainActive || enemyPCritDiving) &&
+      (reach >= 1.15 || !ctx.botOnGround) &&
+      reach <= 3.20 &&
+      dCritChainCount < desiredCritChain &&
+      (this.combat.critsSinceSprintHit < desiredCritChain || !ctx.botOnGround || targetFacingAway) &&
+      (!ctx.botOnGround ||
+        ((ctx.cooldownProgress >= (critChainActive || comboToCritReady || enemyPCritDiving ? 0.0 : 0.22) ||
+          targetEatingOrUsing ||
+          ctx.targetInCobweb ||
+          targetFacingAway ||
+          deflectPunishActive) &&
+          ctx.cooldownProgress <
+            ((targetEatingOrUsing || ctx.targetInCobweb || targetFacingAway || comboToCritReady)
+              ? 0.72
+              : (critChainActive && dCritChainCount >= 1)
+                ? 0.70
+                : 0.68))) &&
+      safeToJumpCrit &&
+      (!ctx.recentlyHit || enemyOnCooldown || critChainActive || ctx.targetAirborne)
+    ) {
+      mode = 'doubleCrit';
+      useDCritBackStab =
+        targetFacingAway ||
+        enemyPCritDiving ||
+        (!ctx.targetAimingAtMe && (reach >= 1.35 || !ctx.botOnGround) && reach <= 2.30) ||
+        (!ctx.targetRetreating && (reach >= 1.15 || !ctx.botOnGround) && reach <= 1.85 && ctx.cooldownProgress < 0.58 && (hasFullMomentum || !ctx.botOnGround));
+      useLungeDCrit = true;
+      useSprintCrit = reach >= 2.05;
+      useHopCrit = !useDCritBackStab && (this.opponentJumpResetDetected || targetRetreating) && reach >= 2.30 && reach <= 3.05;
+      useCritSpam = true;
+      useStrafeDCrit = Boolean(
+        !useDCritBackStab &&
+        !targetActivelyRunning &&
+        !ctx.inJumpResetArc &&
+        reach <= 2.85 &&
+        (ctx.targetAimingAtMe || mirrorActive || isHighPing || this.combat.consecutiveHitsTaken >= 1 || dCritChainCount >= 1)
+      );
+      useStrafe = Boolean((useStrafeDCrit || (useDCritBackStab && ctx.botVelY > 0.05 && reach <= 2.15)) && !ctx.botOnGround);
+      useStraightLine = !useStrafe;
+      actionTag = useDCritBackStab
+        ? 'dcrit_backstab'
+        : useStrafeDCrit
+          ? 'strafe_dcrit'
+          : 'lunge_dcrit';
+    } else if (
+      // Reverse Deflect / Losing Close Nose-to-Nose (< 1.78 reach off cooldown): tight sidesweep to break their lock (NO turnback baits)
       (this.combat.reverseDeflectWindow || this.combat.consecutiveHitsTaken >= 2) &&
       !ctx.holdingCombo &&
       reach <= 2.85
@@ -1666,12 +1698,8 @@ class CombatAI {
         actionTag = 'sidesweep';
       } else {
         mode = 'combo';
-        usePickHit = targetHasMomentum && enemyReadyToSwing && reach <= 2.85;
+        usePickHit = targetHasMomentum && enemyReadyToSwing && reach <= 2.95;
         useFollowupSweep = this.combat.hasTechnique('punishSweep') && reach <= 2.35;
-        if (this.combat.hasTechnique('turnback') && reach <= 1.95 && ctx.cooldownProgress < 0.65 && now - this.lastTurnbackArmAt > 1100) {
-          useTurnback = true;
-          this.lastTurnbackArmAt = now;
-        }
         useStrafe = false;
         useStraightLine = true;
         actionTag = usePickHit ? 'pick_hit' : 'combo_sprint';
@@ -1695,79 +1723,36 @@ class CombatAI {
       useStrafe = false;
       actionTag = 'pick_hit';
     } else {
-      // Primary Straight-Line Trade & 3-Block Combo Engine (W-Tap / S-Tap Spacing + Sprint Sweeps + Delayed Hits)
+      // Primary Straight-Line Trade & Sub-100% Tempo Combo Engine (W-Tap / S-Tap Spacing + Fast Free Hits — NO baits)
       mode = 'combo';
       useStraightLine = true;
       useStrafe = false;
       useInsaneSpacing = true;
       useMaxComboSpacing = true;
-      preferSTapReset = reach <= 2.45 && !targetRetreating && !targetFacingAway;
+      preferSTapReset = reach <= 2.38 && !targetRetreating && !targetFacingAway;
 
-      // Delayed Sprint Hit mid-combo or mirror-tempo break: bait jump resets, desync identical ticks, or hold 2.58-2.90 edge spacing
-      const mirrorTempoDelay = Boolean(
-        mirrorActive &&
-        this.tempoMixupPhase === 1 &&
-        reach >= 2.05 &&
-        reach <= 2.68 &&
-        (delayPerf.rate >= fastTradePerf.rate || groundedSuppressed)
-      );
+      // Delayed Sprint Hit strictly when mid-combo against predictable jump-resetters (no passive stalling)
       delaySprintHit = Boolean(
         this.combat.hasTechnique('delayedSprintHit') &&
         !targetRetreating &&
         !targetFacingAway &&
         !targetLowHp &&
         !targetEatingOrUsing &&
-        ((this.combat.consecutiveHitsLanded >= 2 &&
-          (this.opponentJumpResetDetected || ctx.targetRising) &&
-          reach >= 1.90 &&
-          reach <= 2.72) ||
-          (ctx.holdingCombo &&
-            reach >= 1.95 &&
-            reach < 2.48 &&
-            (this.opponentStyle !== 'nokb_brawler' || !enemyReadyToSwing)) ||
-          mirrorTempoDelay)
+        this.combat.consecutiveHitsLanded >= 2 &&
+        (this.opponentJumpResetDetected || ctx.targetRising) &&
+        reach >= 2.00 &&
+        reach <= 2.65
       );
-      if (delaySprintHit && (mirrorTempoDelay || (this.combat.consecutiveHitsLanded >= 2 && (this.opponentJumpResetDetected || ctx.targetRising)))) {
-        delaySprintMs = mirrorTempoDelay ? 95 : 105;
+      if (delaySprintHit) {
+        delaySprintMs = 75;
       }
 
-      // Mirror / Grounded-Stalemate Whiff-Bait: step just past 3.00 as opponent's 84.6% swing fires, then punish their 625ms recovery!
-      const canArmWhiffBait = Boolean(
-        this.combat.consecutiveHitsLanded === 0 &&
-        ctx.botOnGround &&
-        !ctx.inJumpResetArc &&
-        !targetRetreating &&
-        !targetFacingAway &&
-        !targetEatingOrUsing &&
-        !targetLowHp &&
-        reach >= 2.58 &&
-        reach <= 3.10 &&
-        enemyCooldownProgress >= 0.72 &&
-        enemyCooldownProgress <= 0.96 &&
-        ctx.cooldownProgress < 0.86 &&
-        (mirrorActive || deflectPerf.rate > fastTradePerf.rate + 0.10) &&
-        now - this.lastWhiffBaitArmAt > 900
-      );
-      if (canArmWhiffBait) {
-        this.whiffBaitUntil = now + 130;
-        this.lastWhiffBaitArmAt = now;
-      }
-      if (now < this.whiffBaitUntil && (reach >= 3.22 || opponentWhiffedRecently || enemyOnCooldown || ctx.cooldownProgress >= 0.94)) {
-        this.whiffBaitUntil = 0;
-      }
-      useWhiffBait = Boolean(now < this.whiffBaitUntil && ctx.botOnGround && reach < 3.15 && !targetRetreating);
+      // No baits — always continuous agro
+      this.whiffBaitUntil = 0;
+      useWhiffBait = false;
 
-      // Sprint Sweep: intentionally hold W without resetting once when they hold S in combo so they can't fly out
-      useSprintSweep = Boolean(
-        this.combat.hasTechnique('sprintSweep') &&
-        swordState === 'COMBO_HOLD' &&
-        (ctx.sprintSweepsInRow || 0) < 1 &&
-        targetBackingInCombo &&
-        reach >= 2.25 &&
-        reach <= 2.95 &&
-        !targetLowHp &&
-        !ctx.targetInCobweb
-      );
+      // No accidental sweeps: keep clean W+Sprint resets instead of low-KB sprint sweeps
+      useSprintSweep = false;
 
       // Active off-cooldown angle strafe during neutral/losing trades or tight chest range (< 1.85)
       const closeChestClipRisk = Boolean(
@@ -1778,8 +1763,9 @@ class CombatAI {
       );
       const wantsAngleCut = Boolean(
         !ctx.inJumpResetArc &&
-        ctx.cooldownProgress < 0.64 &&
-        reach <= 3.25 &&
+        !(useHighPingHitStack && this.combat.consecutiveHitsLanded >= 1 && reach >= 2.05) &&
+        ctx.cooldownProgress < 0.56 &&
+        reach <= 3.20 &&
         (closeChestClipRisk ||
           !ctx.holdingCombo ||
           this.combat.consecutiveHitsTaken >= 1 ||
@@ -1789,37 +1775,50 @@ class CombatAI {
       );
       if (wantsAngleCut) {
         useStrafe = true;
-        useSidesweep = reach <= 2.20 || closeChestClipRisk;
       }
 
       allowEarlyEscaperPickHit =
         swordState === 'COMBO_HOLD' &&
         targetRetreating &&
+        !targetApproaching &&
         ctx.botOnGround &&
-        reach >= 2.35 &&
-        reach <= 2.98 &&
+        reach >= 2.65 &&
+        reach <= 3.25 &&
         !targetLowHp;
-      usePickHit = targetHasMomentum && enemyReadyToSwing && !winningTrade && reach >= 2.35 && reach <= 2.95;
-      useFollowupSweep = ctx.targetAirborne && reach >= 2.65 && reach <= 2.92 && winningTrade;
+      // Full-KB 84.6% momentum interrupt when enemy has momentum or during high-ping stack exchanges (no <84.6% weak hits!)
+      usePickHit = Boolean(
+        ctx.botOnGround &&
+        !ctx.recentlyHit &&
+        reach >= 2.15 &&
+        reach <= (isHighPing ? 3.25 : 2.98) &&
+        ((targetHasMomentum && enemyReadyToSwing && !winningTrade) ||
+          (useHighPingHitStack && this.combat.consecutiveHitsLanded >= 1))
+      );
+      useFollowupSweep = false;
+      const alreadyDroppingForCrit = Boolean(
+        !critSuppressed &&
+        !this.combat.isSprinting &&
+        (ctx.isFallingForCrit || ((ctx.fallingTicks || 0) >= 2 && (ctx.botVelY || 0) <= -0.10))
+      );
       useFallingSprintHit =
         !ctx.botOnGround &&
-        ctx.targetAirborne &&
-        reach <= 2.95 &&
-        winningTrade &&
-        (critSuppressed || (reach >= 2.75 && targetRetreating) || (!enemyOnCooldown && ctx.targetAimingAtMe && ctx.botVelY > -0.10));
+        !alreadyDroppingForCrit &&
+        reach <= (isHighPing ? 3.08 : 2.95) &&
+        (ctx.targetAirborne || (reach >= 2.65 && targetRetreating) || critSuppressed) &&
+        (winningTrade || isHighPing) &&
+        (critSuppressed ||
+          (isHighPing && (!enemyOnCooldown || ctx.targetAirborne)) ||
+          (reach >= 2.75 && targetRetreating) ||
+          (!enemyOnCooldown && ctx.targetAimingAtMe && ctx.botVelY > -0.10));
       actionTag = hitOutOfRangeRebound
         ? 'rebound_stap_combo'
-        : useWhiffBait
-          ? 'whiff_bait'
-          : useSprintSweep
-            ? 'sprint_sweep'
-            : delaySprintHit
-              ? 'delayed_sprint'
-              : usePickHit
-                ? 'pick_hit'
-                : useSidesweep
-                  ? 'sidesweep'
-                  : 'combo_sprint';
+        : delaySprintHit
+          ? 'delayed_sprint'
+          : useHighPingHitStack && this.combat.consecutiveHitsLanded >= 1
+            ? 'high_ping_stack'
+            : usePickHit
+              ? 'pick_hit'
+              : 'combo_sprint';
     }
 
     // 1vN outnumbered escape strafe if pinched
@@ -1837,7 +1836,7 @@ class CombatAI {
       !crowd.isOutnumbered &&
       useStrafe &&
       !keepAirCritStrafe &&
-      (reach > 3.25 || ctx.cooldownProgress >= 0.64 || mode === 'approach' || mode === 'flyout' || ctx.inJumpResetArc)
+      (reach > 3.25 || ctx.cooldownProgress >= 0.58 || mode === 'approach' || mode === 'flyout' || ctx.inJumpResetArc)
     ) {
       useStrafe = false;
       useSidesweep = false;
@@ -1851,7 +1850,8 @@ class CombatAI {
 
     if (
       this.combat.hasTechnique('crouchDodge') &&
-      botHp <= 8 &&
+      botHp <= 6 &&
+      ctx.cooldownProgress < 0.66 &&
       ctx.distance <= 2.65 &&
       ctx.targetFalling &&
       ctx.targetAimingAtMe
@@ -1859,30 +1859,29 @@ class CombatAI {
       useCrouchDodge = true;
     }
 
-    // Golden Rule of Knockback: mid-combo, don't grounded sprint-hit a falling target right above ground
-    // (hitting them mid-fall gives falling KB & breaks our combo; wait 1-3 ticks for low-Y/rising KB!)
+    // Golden Rule of Knockback: brief 1-2 tick hold ONLY when target is falling sharply right above ground
     const targetHeightAboveBot = ctx.targetPos && ctx.botPos ? ctx.targetPos.y - ctx.botPos.y : 0;
     const goldenRuleHoldSprintHit = Boolean(
       this.combat.hasTechnique('goldenRuleKB') &&
       mode === 'combo' &&
+      !crowd.isOutnumbered &&
       !hitOutOfRangeRebound &&
       this.combat.consecutiveHitsLanded >= 1 &&
       ctx.botOnGround &&
       ctx.targetFalling &&
-      ctx.targetVelY < -0.10 &&
-      targetHeightAboveBot > 0.04 &&
-      targetHeightAboveBot <= 0.85 &&
+      ctx.targetVelY < -0.14 &&
+      targetHeightAboveBot > 0.14 &&
+      targetHeightAboveBot <= 0.80 &&
       reach >= 1.65 &&
-      reach < 2.72 &&
+      reach < 2.55 &&
       !targetLowHp &&
       !targetEatingOrUsing &&
       !targetFacingAway &&
       !ctx.targetRetreating
     );
 
-    // Phase 1 (84.6% Advantage Hit) vs Phase 2 (96%+ Delayed Combo Maintenance):
-    // - Use 84.6% (Tick 11, 550ms) to win first hit, break stalemates, punish jump-resets, save outer-edge combos, or finish kills.
-    // - Once holding a combo inside < 2.72 reach, intentionally delay hits to 96%+ (and wait for Golden Rule / spacing) to milk combos!
+    // Kylaz Sub-100% Tempo Engine: fire at 84.6% (Tick 11 = 548ms, >0.90 scale -> full KB & 1.5x Crit!) across
+    // neutral, trades, crit chains, air juggles, and combo pressure so we consistently out-pace opponents.
     const holdingCleanCombo = Boolean(
       this.combat.consecutiveHitsLanded >= 1 &&
       !ctx.recentlyHit &&
@@ -1890,10 +1889,9 @@ class CombatAI {
     );
     const outerEdgeComboSave = Boolean(
       holdingCleanCombo &&
-      reach >= 2.86 &&
+      reach >= 2.65 &&
       reach <= 3.00
     );
-    // Unlock 84.6% (Tick 11, 550ms -> 0.92 scale > 0.90F) on all crit modes so crits fire 50-75ms faster!
     const fast846CritOpening = Boolean(
       mode === 'crit' ||
       mode === 'doubleCrit' ||
@@ -1909,7 +1907,8 @@ class CombatAI {
       swordState === 'ENGAGE_NEUTRAL' ||
       swordState === 'TRADE_EXCHANGE' ||
       inQuickCombo ||
-      this.combat.consecutiveHitsLanded === 0 ||
+      useHighPingHitStack ||
+      this.combat.consecutiveHitsLanded <= 1 ||
       this.combat.consecutiveHitsTaken >= 1 ||
       ctx.deflectArmed ||
       ctx.inJumpResetArc ||
@@ -1920,6 +1919,8 @@ class CombatAI {
       allowEarlyEscaperPickHit ||
       usePickHit ||
       useFallingSprintHit ||
+      ctx.targetAirborne ||
+      ctx.targetApproaching ||
       targetEatingOrUsing ||
       targetLowHp ||
       targetRetreating ||
@@ -1929,12 +1930,14 @@ class CombatAI {
     );
     const delayComboHit = Boolean(
       holdingCleanCombo &&
+      !crowd.isOutnumbered &&
       !inQuickCombo &&
       !useFastAdvantageHit &&
       mode === 'combo' &&
-      reach < 2.72 &&
-      (!isHighPing || reach >= 2.35) &&
-      !(ctx.targetApproaching && reach < 2.40) &&
+      reach < 2.55 &&
+      enemyOnCooldown &&
+      !ctx.targetAirborne &&
+      !ctx.targetApproaching &&
       !targetLowHp &&
       !targetEatingOrUsing &&
       !targetRetreating &&
@@ -2027,6 +2030,7 @@ class CombatAI {
       targetEatingOrUsing,
       targetStationary,
       safeToJumpCrit,
+      comboToCritReady,
       deflectPunishActive,
       winningTrade,
       hasFullMomentum,
@@ -2086,7 +2090,10 @@ class CombatAI {
       targetBackingInCombo,
       targetFacingAway,
       isHighPing,
+      botPing,
       combinedPing,
+      useHighPingHitStack,
+      useEarly3Block: isHighPing,
       crowd,
       flankerClose: crowd.secondaryThreats.some((t) => t.distance <= 3.8),
       secondaryThreats: crowd.secondaryThreats,
