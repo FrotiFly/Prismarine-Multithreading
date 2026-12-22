@@ -8,6 +8,7 @@ const targetSystem = require('./JS/TargetSystem.js');
 const combat = require('./JS/Combat.js');
 const commonsense = require('./PLUGINS/CommonSense.js');
 const utils = require('./PLUGINS/Utils.js');
+const { collectBotTelemetry } = require('./JS/BotTelemetry.js');
 
 /**
  * Fix Mineflayer 4.x dividing lpVec3 entity_velocity by 8000 on MC 1.21.9+ (1.21.11),
@@ -110,6 +111,13 @@ function initBot() {
         try {
           bot.quit('Stopped from dashboard');
         } catch (_) {}
+      } else if (msg?.type === 'setDebug') {
+        const nextDebug = Boolean(msg.enabled);
+        try {
+          bot.combat?.setDebugMode?.(nextDebug);
+          bot.combat?.debugLog?.('WORKER', `Debug mode ${nextDebug ? 'enabled' : 'disabled'} from dashboard`);
+        } catch (_) {}
+        emitTelemetryNow(true);
       }
     });
   }
@@ -234,6 +242,22 @@ function initBot() {
 
   postStatus('botReady', { username });
 
+  let lastTelemetryEmitAt = 0;
+  const emitTelemetryNow = (force = false) => {
+    if (!bot.entity && !bot.inventory) return;
+    const now = Date.now();
+    if (!force && now - lastTelemetryEmitAt < 180) return;
+    lastTelemetryEmitAt = now;
+    try {
+      const telemetry = collectBotTelemetry(bot);
+      if (telemetry) {
+        postStatus('telemetry', { username, telemetry });
+      }
+    } catch (_) {
+      // Non-fatal telemetry read guard
+    }
+  };
+
   const emitWorkerMetrics = () => {
     const mem = process.memoryUsage();
     postStatus('metrics', {
@@ -247,9 +271,16 @@ function initBot() {
   const metricsTimer = setInterval(emitWorkerMetrics, 2000);
   if (typeof metricsTimer.unref === 'function') metricsTimer.unref();
 
+  const telemetryTimer = setInterval(() => emitTelemetryNow(false), 450);
+  if (typeof telemetryTimer.unref === 'function') telemetryTimer.unref();
+
   bot.once('spawn', () => {
     postStatus('spawn', { username });
     bot.utils?.equipWeapon?.(true)?.catch?.(() => {});
+    emitTelemetryNow(true);
+
+    bot.on('health', () => emitTelemetryNow(false));
+    bot.on('playerCollect', () => setTimeout(() => emitTelemetryNow(false), 60));
 
     // Proactive AuthMe fallback if the server did not emit a prompt in chat/title yet
     setTimeout(() => {

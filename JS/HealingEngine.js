@@ -5,6 +5,7 @@
  */
 
 const { Vec3 } = require('vec3');
+const { canConsumeGap } = require('./CombatInvariants.js');
 
 function normalizeAngle(rad) {
   let a = rad;
@@ -84,6 +85,7 @@ class HealingEngine {
     this.committedToGapUntil = 0;
     this.committedToGapStartedAt = 0;
     this.postGapCooldownUntil = 0;
+    this.gapRetryBackoffUntil = 0;
     this.lastEscapeYaw = null;
     this.eatEscapeYaw = null;
     this.kbWaitActive = false;
@@ -278,6 +280,7 @@ class HealingEngine {
     this.committedToGapUntil = 0;
     this.committedToGapStartedAt = 0;
     this.postGapCooldownUntil = 0;
+    this.gapRetryBackoffUntil = 0;
     this.lastSatGapAt = 0;
     this.lastEscapeYaw = null;
     this.eatEscapeYaw = null;
@@ -315,9 +318,25 @@ class HealingEngine {
     if (this.kbWaitActive || (this.committedToGapUntil > now && this.phase === 'IDLE')) {
       this.kbWaitActive = false;
       this.kbBoostUntil = Math.max(this.kbBoostUntil, now + 480);
-      if (this.getBestGapItem()) {
+      const invCheck = this.getInventoryCounts();
+      const hpNow = typeof this.bot.health === 'number' ? this.bot.health : 20;
+      const gapGate = canConsumeGap({
+        now,
+        lastGapEndedAt: this.lastGapEndedAt,
+        postGapCooldownUntil: this.postGapCooldownUntil,
+        cancelBackoffUntil: this.gapRetryBackoffUntil,
+        hp: hpNow,
+        absorption: this.getBotAbsorption(),
+        regenBonus: this.getRegenIIBonus(),
+        hasSplashPots: (invCheck.splashPotCount || 0) > 0,
+        emergency: hpNow <= 10.0,
+      });
+      if (this.getBestGapItem() && gapGate.ok) {
         this.committedToGapStartedAt = now;
         this.committedToGapUntil = Math.max(this.committedToGapUntil, now + 2600);
+      } else {
+        this.committedToGapUntil = 0;
+        this.committedToGapStartedAt = 0;
       }
       if (this.combat?.ai) {
         this.combat.ai.flyoutUntil = 0;
@@ -669,7 +688,9 @@ class HealingEngine {
     this.kbBoostUntil = 0;
     this.pendingCobweb = null;
 
-    if (typeof opts.escapeYaw === 'number' && Number.isFinite(opts.escapeYaw)) {
+    if (opts.stayFacingTarget) {
+      this.eatEscapeYaw = null;
+    } else if (typeof opts.escapeYaw === 'number' && Number.isFinite(opts.escapeYaw)) {
       this.eatEscapeYaw = opts.escapeYaw;
     } else if (opts.keepEscapeYaw || wasDisengaging) {
       this.eatEscapeYaw =
@@ -677,11 +698,8 @@ class HealingEngine {
           ? this.lastEscapeYaw
           : (ctx?.botPos && ctx?.targetPos ? this.computeBestEscapeYaw(ctx) : null);
     } else if (ctx?.botPos && ctx?.targetPos) {
-      const awayYaw = this.computeBestEscapeYaw(ctx);
-      const curYaw = this.combat?.aimInitialized
-        ? this.combat.aimYaw
-        : (typeof this.bot.entity?.yaw === 'number' ? this.bot.entity.yaw : 0);
-      this.eatEscapeYaw = Math.abs(normalizeAngle(awayYaw - curYaw)) < 1.35 ? awayYaw : null;
+      // Always compute an escape yaw so eating turns away and runs forward instead of slowly walking backward
+      this.eatEscapeYaw = this.computeBestEscapeYaw(ctx);
     } else {
       this.eatEscapeYaw = null;
     }
@@ -764,6 +782,9 @@ class HealingEngine {
     this.lastEscapeYaw = null;
     this.kbWaitActive = false;
     this.kbBoostUntil = 0;
+    if (reason !== 'no_healing_left') {
+      this.gapRetryBackoffUntil = Math.max(this.gapRetryBackoffUntil, Date.now() + 3000);
+    }
     this.bot.utils?.setEatingState?.(false);
     if (!wasOffhand) {
       this.equipSwordFast();
@@ -787,7 +808,7 @@ class HealingEngine {
     this.kbWaitActive = false;
     this.kbBoostUntil = 0;
     this.lastGapEndedAt = now;
-    this.postGapCooldownUntil = now + 2200;
+    this.postGapCooldownUntil = now + 12000;
     this.bot.utils?.setEatingState?.(false);
     if (!wasOffhand) {
       this.equipSwordFast();
@@ -1151,12 +1172,11 @@ class HealingEngine {
     let vulnerabilityMod = 1.0;
     if (botInCobweb) vulnerabilityMod *= 1.6;
     if (shieldOnCooldown) vulnerabilityMod *= 1.3;
-    // Airborne / Rising (cannot jump-reset): ignore our own deliberate falling crit jumps
-    if (!ctx.botOnGround && ((ctx.botVelY ?? 0) >= -0.04 || Boolean(ctx.recentlyHit))) {
+    const recentPressure = this.getRecentPressure(now);
+    // Airborne / Rising (cannot jump-reset): only penalize when recently hit or rising under active damage pressure
+    if (!ctx.botOnGround && (Boolean(ctx.recentlyHit) || ((ctx.botVelY ?? 0) >= 0.05 && recentPressure >= 4.0))) {
       vulnerabilityMod *= 1.25;
     }
-
-    const recentPressure = this.getRecentPressure(now);
     const dist = Number.isFinite(ctx.distance) ? ctx.distance : 99;
     const reach = Number.isFinite(ctx.reachDist) ? ctx.reachDist : dist;
     const enemyState = this.getEnemyEatingOrPottingState(ctx);
@@ -1359,10 +1379,9 @@ class HealingEngine {
           (ctx.targetAimingAtMe ?? true) &&
           (enemyWeaponReady || (ctx.enemyCooldownProgress ?? 1) >= 0.55 || enemyApproaching)
       );
-      const canSafelyTankOneHit = !singleHitLethal || inv.totemCount > 0 || hp > 6.0;
+      const canSafelyTankOneHit = !singleHitLethal && band < 4 && hp > 9.0 && reach < 2.8 && (!inv.totemCount || hp > 10.5);
 
-      // Stay in normal melee with no fixed timer while enemy is actively trading in reach;
-      // the instant they hit us (or drop out of close melee), fly out 180° immediately on KB.
+      // Only briefly wait for a KB boost hit in Band 3 when close & safe; in Band 4 or low HP, turn 180° and run immediately!
       const waitingForKbDisengage = Boolean(
         !kbBoostActive &&
           !alreadyCommitted &&
@@ -1387,7 +1406,18 @@ class HealingEngine {
         });
       }
 
-      if (commitGap && inv.gapCount > 0 && !botInCobweb && !alreadyCommitted) {
+      const commitAllowed = commitGap && inv.gapCount > 0 && !botInCobweb && !alreadyCommitted && canConsumeGap({
+        now,
+        lastGapEndedAt: this.lastGapEndedAt,
+        postGapCooldownUntil: this.postGapCooldownUntil,
+        cancelBackoffUntil: this.gapRetryBackoffUntil,
+        hp,
+        absorption,
+        regenBonus,
+        hasSplashPots: inv.splashPotCount > 0,
+        emergency: band >= 4 || hp <= 10.0,
+      }).ok;
+      if (commitAllowed) {
         this.committedToGapStartedAt = now;
         this.committedToGapUntil = now + 2600;
       }
@@ -1463,9 +1493,12 @@ class HealingEngine {
         return emit({ action: 'post_eat_fast_attack' });
       }
 
-      // Rule IV: Gap Hysteresis — only abort on genuine lethal Band 4 / LethalPopCheck breach < 2.4m (or timeout)
+      // Rule IV: Gap Hysteresis — only abort on genuine lethal Band 4 / single-hit lethal breach inside melee range
       const emergencyBreach =
-        dist < 2.4 && enemyWeaponReady && (dangerScore >= tCrit || lethalPopCheck) && (eatTicks >= 0);
+        eatTicks >= 1 &&
+        enemyWeaponReady &&
+        ((dist < 2.15 && (singleHitLethal || hp <= 6.5)) ||
+          (dist < 2.4 && dangerScore >= tCrit + 0.15));
 
       if (emergencyBreach) {
         this.cancelGap('emergency_breach_band4');
@@ -1516,8 +1549,8 @@ class HealingEngine {
         }
 
         const remainingMs = this.committedToGapUntil - now;
-        const boxedInFallback = (Boolean(ctx.backWallBlocked) || remainingMs < 900) && dist >= 3.8;
-        if (dist >= 5.0 || enemyRetreating || enemyState.isEating || boxedInFallback) {
+        const boxedInFallback = (Boolean(ctx.backWallBlocked) || remainingMs < 650) && dist >= 4.0;
+        if (dist >= 5.5 || enemyRetreating || enemyState.isEating || boxedInFallback) {
           if (this.beginFastGapple(ctx, { keepEscapeYaw: true })) {
             return emitEating(true);
           }
@@ -1572,14 +1605,30 @@ class HealingEngine {
       });
     }
 
-    // Post-punish own gap only if actually hurt and enemy is not an immediate finish
+    const gapGate = (opts = {}) => canConsumeGap({
+      now,
+      lastGapEndedAt: this.lastGapEndedAt,
+      postGapCooldownUntil: this.postGapCooldownUntil,
+      cancelBackoffUntil: this.gapRetryBackoffUntil,
+      hp,
+      absorption,
+      regenBonus,
+      hasSplashPots: inv.splashPotCount > 0,
+      ...opts,
+    });
+    const canGapNormal = gapGate().ok;
+    const canGapEmergency = gapGate({ emergency: true }).ok;
+    const canGapSat = gapGate({ reason: 'saturation' }).ok;
+
+    // Post-punish own gap only if genuinely hurt, cooled down, and enemy is not an immediate finish
     if (
       now < this.gapPunishReadyToEatUntil &&
       inv.gapCount > 0 &&
       !botInCobweb &&
-      dist >= 3.0 &&
-      hp <= 14.0 &&
-      !ctx.targetLowHp
+      dist >= 3.2 &&
+      hp <= 10.5 &&
+      !ctx.targetLowHp &&
+      canGapNormal
     ) {
       if (this.beginFastGapple(ctx)) {
         this.gapPunishReadyToEatUntil = 0;
@@ -1593,56 +1642,53 @@ class HealingEngine {
       return emit({ action: 'melee' });
     }
 
-    const canGapCooldown = now >= this.postGapCooldownUntil;
-
     // === BAND 2: MEDIUM DANGER / OPPORTUNISTIC SUSTAIN (0.35 <= DangerScore < 0.70) ===
-    // Rely on melee during trades; never disengage after 1-2 hits just for saturation.
+    // Rely on melee during trades; never disengage just for regen/saturation or shield-breaks.
     if (band === 2) {
-      // 1. Symmetric Mirror Gap (enemy eating/potting at safe dist >= 3.4m, bot genuinely hurt, not dominating trade)
+      // 1. Symmetric Mirror Gap (enemy eating/potting at safe dist >= 4.0m, bot genuinely hurt, cooled down)
       if (
         (enemyState.isEating || enemyState.isPotting) &&
-        dist >= 3.4 &&
-        hp <= 14.5 &&
+        dist >= 4.0 &&
+        hp <= 11.5 &&
         inv.gapCount > 0 &&
         !botInCobweb &&
-        (canGapCooldown || hp <= 10.0) &&
-        (!isWinningTrade || (hp <= 11.0 && dist >= 4.2))
+        canGapNormal &&
+        (!isWinningTrade || hp <= 8.5)
       ) {
         if (this.beginFastGapple(ctx)) {
           return emitEating(true);
         }
       }
 
-      // 2. Trap Window Gap (enemy webbed/shield-stunned at 2.2-3.0m, hurt, not winning hard)
-      const enemyTrapped = Boolean(ctx.targetInCobweb || ctx.shieldDisabled);
+      // 2. Trap Window Gap (enemy webbed ONLY — breaking shield is a crit/combo punish, never a gap!)
       if (
-        enemyTrapped &&
+        Boolean(ctx.targetInCobweb) &&
         dist >= 2.2 &&
         dist <= 3.0 &&
         inv.gapCount > 0 &&
         !botInCobweb &&
-        hp <= 14.0 &&
-        canGapCooldown &&
-        (!isWinningTrade || hp <= 10.0)
+        hp <= 10.5 &&
+        canGapNormal &&
+        (!isWinningTrade || hp <= 8.0)
       ) {
-        if (this.beginFastGapple(ctx)) {
+        if (this.beginFastGapple(ctx, { stayFacingTarget: true })) {
           return emitEating(false);
         }
       }
 
-      // 3. Strictly gated Saturation Refill (ONLY when genuinely hungry, out of melee, cooled down, and NOT after 1-2 hits)
+      // 3. Strictly gated Saturation Refill (long 20s cooldown, genuinely hungry, well outside melee)
       const food = this.bot.food ?? 20;
       const sat = this.bot.foodSaturation ?? 5;
-      const genuinelyHungry = food <= 14 || (sat <= 0.05 && food <= 17 && hp <= 16.0);
-      const outOfRecentExchange = now - (this.combat?.lastHurtAt || 0) >= 1800 || dist >= 6.0;
-      const safeSatSpacing = dist >= 5.2 || (dist >= 4.2 && enemyRetreating);
+      const genuinelyHungry = food <= 12 || (sat <= 0.05 && food <= 15 && hp <= 13.0);
+      const outOfRecentExchange = now - (this.combat?.lastHurtAt || 0) >= 2400 || dist >= 6.5;
+      const safeSatSpacing = dist >= 6.0 || (dist >= 5.0 && enemyRetreating);
       if (
         genuinelyHungry &&
         !isWinningTrade &&
         !botInCobweb &&
         inv.gapCount > 0 &&
-        canGapCooldown &&
-        now - this.lastSatGapAt >= 8000 &&
+        canGapSat &&
+        now - this.lastSatGapAt >= 20000 &&
         outOfRecentExchange &&
         safeSatSpacing
       ) {
@@ -1662,7 +1708,7 @@ class HealingEngine {
         if (this.hooks.tryPearlEscape(ctx)) {
           return emit({ action: 'pearl_hook' });
         }
-        const webPotHp = isWinningTrade ? 11.0 : 14.0;
+        const webPotHp = isWinningTrade ? 10.0 : 12.5;
         if (inv.splashPotCount > 0 && hp <= webPotHp) {
           this.startVectoredSplashPot(ctx, {
             bodyBlocked: true,
@@ -1681,20 +1727,20 @@ class HealingEngine {
       // Symmetric Mirror Check
       if (
         (enemyState.isEating || enemyState.isPotting) &&
-        dist >= 3.4 &&
-        hp <= 14.5 &&
+        dist >= 4.0 &&
+        hp <= 11.5 &&
         inv.gapCount > 0 &&
-        (canGapCooldown || hp <= 10.0) &&
-        (!isWinningTrade || hp <= 11.0)
+        canGapNormal &&
+        (!isWinningTrade || hp <= 8.5)
       ) {
         if (this.beginFastGapple(ctx)) {
           return emitEating(true);
         }
       }
 
-      // Branch A — Normal Ground: Create Window (>= 5.0m or enemy retreating) -> Consume Gapple
-      if (hp <= 11.5 && inv.gapCount > 0 && (canGapCooldown || hp <= 7.5)) {
-        if (dist >= 5.0 || enemyRetreating || enemyState.isEating) {
+      // Branch A — Normal Ground: Run away to gain distance (>= 5.5m or enemy retreating) -> Consume Gapple
+      if (hp <= 9.0 && inv.gapCount > 0 && (!isWinningTrade || hp <= 6.5) && canGapNormal) {
+        if (dist >= 5.5 || enemyRetreating || enemyState.isEating) {
           if (this.beginFastGapple(ctx)) {
             return emitEating(true);
           }
@@ -1702,12 +1748,17 @@ class HealingEngine {
         return emitDisengage('band3_create_window', false, { commitGap: true, tryWeb: true });
       }
 
-      if (inv.splashPotCount > 0 && hp <= 10.0) {
+      if (inv.splashPotCount > 0 && hp <= 9.5) {
         this.startVectoredSplashPot(ctx, {
           bodyBlocked: hp <= 4.0 && dist < 2.2,
           doublePot: false,
         });
         return emitPotting();
+      }
+
+      // If hurt with no pots and gap on cooldown, still run away to create breathing room while Regen ticks
+      if (hp <= 8.0 && inv.splashPotCount === 0 && !isWinningTrade && dist < 5.0) {
+        return emitDisengage('band3_create_window', false, { commitGap: false, tryWeb: true });
       }
 
       return emit({ action: 'melee' });
@@ -1720,7 +1771,7 @@ class HealingEngine {
       return emit({ action: 'melee' });
     }
 
-    const urgentBand4Heal = hp <= 12.0 || dangerScore >= tCrit + 0.25 || singleHitLethal;
+    const urgentBand4Heal = hp <= 10.0 || dangerScore >= tCrit + 0.25 || singleHitLethal;
     if (!urgentBand4Heal) {
       return emit({ action: 'melee' });
     }
@@ -1752,12 +1803,18 @@ class HealingEngine {
         return emitPotting();
       }
 
-      // 0 Splash Pots remaining -> Pearl stub, then cobweb / KB stall disengage until dist >= 5.0m
+      // 0 Splash Pots remaining -> Pearl stub, then cobweb / KB stall disengage only if gap allowed
       if (this.hooks.tryPearlEscape(ctx)) {
         return emit({ action: 'pearl_hook' });
       }
 
-      return emitDisengage('band4_kb_stall_disengage', false, { commitGap: inv.gapCount > 0, tryWeb: true });
+      if (inv.gapCount > 0 && canGapEmergency) {
+        return emitDisengage('band4_kb_stall_disengage', false, { commitGap: true, tryWeb: true });
+      }
+      if (hp <= 8.5 && !isWinningTrade) {
+        return emitDisengage('band4_disengage_to_5m', false, { commitGap: false, tryWeb: true });
+      }
+      return emit({ action: 'melee' });
     }
 
     // dist >= 3.5m in Band 4
@@ -1765,18 +1822,22 @@ class HealingEngine {
       this.startVectoredSplashPot(ctx, {
         bodyBlocked: false,
         doublePot: false,
-        followWithGap: inv.gapCount > 0,
+        followWithGap: inv.gapCount > 0 && canGapEmergency,
       });
       return emitPotting();
     }
 
-    if (inv.gapCount > 0 && (canGapCooldown || hp <= 10.5)) {
-      if (dist >= 5.0 || enemyRetreating || enemyState.isEating) {
+    if (inv.gapCount > 0 && canGapEmergency) {
+      if (dist >= 5.5 || enemyRetreating || enemyState.isEating) {
         if (this.beginFastGapple(ctx)) {
           return emitEating(true);
         }
       }
       return emitDisengage('band4_disengage_to_5m', false, { commitGap: true });
+    }
+
+    if (hp <= 8.5 && !isWinningTrade && dist < 5.5) {
+      return emitDisengage('band4_disengage_to_5m', false, { commitGap: false });
     }
 
     return emit({ action: 'melee' });

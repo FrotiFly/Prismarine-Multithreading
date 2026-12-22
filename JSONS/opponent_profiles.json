@@ -1,0 +1,338 @@
+{
+  "hnn5": {
+    "username": "hnn5",
+    "opponentStyle": "aggressive",
+    "adaptedCounter": "combo_dcrit_mastery",
+    "opponentEstimatedCooldown": 625,
+    "jumpResetDetected": false,
+    "weights": {
+      "critAggro": 0.99,
+      "comboToCrit": 0.99,
+      "lungeDCrit": 0.99,
+      "dCritBackStab": 0.99,
+      "deflect": 0.99,
+      "noKBCrit": 0.8844,
+      "pCrit": 0.9515,
+      "doubleCrit": 0.99,
+      "uppercut": 0.9375,
+      "sidesweep": 0.9375,
+      "backsweep": 0.5556,
+      "fallingSprintHit": 0.7225,
+      "followupSweep": 0.6378,
+      "sHoldDeflect": 0.7088,
+      "pickHit": 0.99,
+      "strafe": 0.58,
+      "straightLine": 0.98
+    },
+    "bucketStats": {
+      "fast_trade": {
+        "wins": 3.54,
+        "losses": 2.48
+      },
+      "delayed_combo": {
+        "wins": 0,
+        "losses": 0
+      },
+      "crit_chain": {
+        "wins": 2.94,
+        "losses": 0.06
+      },
+      "deflect_strafe": {
+        "wins": 0,
+        "losses": 0
+      }
+    },
+    "roundsFought": 39,
+    "totalTradesWon": 314,
+    "totalTradesLost": 310,
+    "updatedAt": 1797560306303
+  },
+  "hnn4": {
+    "username": "hnn4",
+    "opponentStyle": "combo_player",
+    "adaptedCounter": "deflect_steal_combo",
+    "opponentEstimatedCooldown": 625,
+    "jumpResetDetected": true,
+    "weights": {
+      "critAggro": 0.99,
+      "comboToCrit": 0.9655,
+      "lungeDCrit": 0.99,
+      "dCritBackStab": 0.955,
+      "deflect": 0.99,
+      "noKBCrit": 0.8815,
+      "pCrit": 0.9375,
+      "doubleCrit": 0.99,
+      "uppercut": 0.912,
+      "sidesweep": 0.99,
+      "backsweep": 0.5273,
+      "fallingSprintHit": 0.6384,
+      "followupSweep": 0.6236,
+      "sHoldDeflect": 0.7837,
+      "pickHit": 0.99,
+      "strafe": 0.4837,
+      "straightLine": 0.98
+    },
+    "bucketStats": {
+      "fast_trade": {
+        "wins": 0.55,
+        "losses": 1.82
+      },
+      "delayed_combo": {
+        "wins": 0,
+        "losses": 0
+      },
+      "crit_chain": {
+        "wins": 0.86,
+        "losses": 2.68
+      },
+      "deflect_strafe": {
+        "wins": 0,
+        "losses": 0
+      }
+    },
+    "roundsFought": 39,
+    "totalTradesWon": 359,
+    "totalTradesLost": 265,
+    "updatedAt": 1797560306289
+  },
+  "hnn2": {
+    "username": "hnn2",
+    "opponentStyle": "nokb_brawler",
+    "adaptedCounter": "sidesweep_dcrit_backstab",
+    "opponentEstimatedCooldown": 625,
+    "jumpResetDetected": true,
+    "weights": {
+      "critAggro": 0.9357,
+      "comboToCrit": 0.99,
+      "lungeDCrit": 0.99,
+      "dCritBackStab": 0.99,
+      "deflect": 0.99,
+      "noKBCrit": 0.8943,
+      "pCrit": 0.9034,
+      "doubleCrit": 0.99,
+      "uppercut": 0.8528,
+      "sidesweep": 0.99,
+      "backsweep": 0.5456,
+      "fallingSprintHit": 0.7389,
+      "followupSweep": 0.6328,
+      "sHoldDeflect": 0.99,
+      "pickHit": 0.99,
+      "strafe": 0.4906,
+      "straightLine": 0.98
+    },
+    "bucketStats": {
+      "fast_trade": {
+        "wins": 1.02,
+        "losses": 2.74
+      },
+      "delayed_combo": {
+        "wins": 0,
+        "losses": 0
+      },
+      "crit_chain": {
+        "wins": 0.7,
+        "losses": 1.25
+      },
+      "deflect_strafe": {
+        "wins": 0,
+        "losses": 0
+      }
+    },
+    "roundsFought": 31,
+    "totalTradesWon": 250,
+    "totalTradesLost": 246,
+    "updatedAt": 1797560304989
+  },
+  "hnn6": {
+    "username": "hnn6",
+    "opponentStyle": "aggressive",
+    "adaptedCounter": "combo_dcrit_mastery",
+    "opponentEstimatedCooldown": 625,
+    "jumpResetDetected": true,
+    "weights": {
+      "critAggro": 0.99,
+      "comboToCrit": 0.99,
+      "lungeDCrit": 0.99,
+      "dCritBackStab": 0.99,
+      "deflect": 0.99,
+      "noKBCrit": 0.8823,
+      "pCrit": 0.99,
+      "doubleCrit": 0.99,
+      "uppercut": 0.9391,
+      "sidesweep": 0.99,
+      "backsweep": 0.5577,
+      "fallingSprintHit": 0.6556,
+      "followupSweep": 0.6388,
+      "sHoldDeflect": 0.7928,
+      "pickHit": 0.99,
+      "strafe": 0.5245,
+      "straightLine": 0.98
+    },
+    "bucketStats": {
+      "fast_trade": {
+        "wins": 3.05,
+        "losses": 1.64
+      },
+      "delayed_combo": {
+        "wins": 0,
+        "losses": 0
+      },
+      "crit_chain": {
+        "wins": 5.2,
+        "losses": 1.4
+      },
+      "deflect_strafe": {
+        "wins": 0,
+        "losses": 0
+      }
+    },
+    "roundsFought": 39,
+    "totalTradesWon": 334,
+    "totalTradesLost": 290,
+    "updatedAt": 1797560304240
+  },
+  "hnn3": {
+    "username": "hnn3",
+    "opponentStyle": "aggressive",
+    "adaptedCounter": "combo_dcrit_mastery",
+    "opponentEstimatedCooldown": 625,
+    "jumpResetDetected": true,
+    "weights": {
+      "critAggro": 0.9658,
+      "comboToCrit": 0.99,
+      "lungeDCrit": 0.99,
+      "dCritBackStab": 0.9459,
+      "deflect": 0.99,
+      "noKBCrit": 0.9247,
+      "pCrit": 0.9375,
+      "doubleCrit": 0.9755,
+      "uppercut": 0.8546,
+      "sidesweep": 0.9515,
+      "backsweep": 0.5154,
+      "fallingSprintHit": 0.7858,
+      "followupSweep": 0.6177,
+      "sHoldDeflect": 0.7837,
+      "pickHit": 0.99,
+      "strafe": 0.5285,
+      "straightLine": 0.98
+    },
+    "bucketStats": {
+      "fast_trade": {
+        "wins": 0.86,
+        "losses": 1.35
+      },
+      "delayed_combo": {
+        "wins": 0,
+        "losses": 0
+      },
+      "crit_chain": {
+        "wins": 1.57,
+        "losses": 0.53
+      },
+      "deflect_strafe": {
+        "wins": 0,
+        "losses": 0.09
+      }
+    },
+    "roundsFought": 56,
+    "totalTradesWon": 419,
+    "totalTradesLost": 477,
+    "updatedAt": 1797560303502
+  },
+  "archerx5": {
+    "username": "Archerx5",
+    "opponentStyle": "crit_spammer",
+    "adaptedCounter": "grounded_anti_air_combo",
+    "opponentEstimatedCooldown": 625,
+    "jumpResetDetected": false,
+    "weights": {
+      "critAggro": 0.8737,
+      "comboToCrit": 0.9655,
+      "lungeDCrit": 0.99,
+      "dCritBackStab": 0.99,
+      "deflect": 0.99,
+      "noKBCrit": 0.9537,
+      "pCrit": 0.99,
+      "doubleCrit": 0.89,
+      "uppercut": 0.9305,
+      "sidesweep": 0.99,
+      "backsweep": 0.4863,
+      "fallingSprintHit": 0.9136,
+      "followupSweep": 0.6032,
+      "sHoldDeflect": 0.99,
+      "pickHit": 0.99,
+      "strafe": 0.617,
+      "straightLine": 0.98
+    },
+    "bucketStats": {
+      "fast_trade": {
+        "wins": 1.39,
+        "losses": 8.65
+      },
+      "delayed_combo": {
+        "wins": 0,
+        "losses": 0
+      },
+      "crit_chain": {
+        "wins": 2.04,
+        "losses": 3.49
+      },
+      "deflect_strafe": {
+        "wins": 0,
+        "losses": 0
+      }
+    },
+    "roundsFought": 14,
+    "totalTradesWon": 237,
+    "totalTradesLost": 263,
+    "updatedAt": 1797560154690
+  },
+  "hnn1": {
+    "username": "hnn1",
+    "opponentStyle": "combo_player",
+    "adaptedCounter": "grounded_anti_air_combo",
+    "opponentEstimatedCooldown": 625,
+    "jumpResetDetected": true,
+    "weights": {
+      "critAggro": 0.8549,
+      "comboToCrit": 0.9496,
+      "lungeDCrit": 0.99,
+      "dCritBackStab": 0.955,
+      "deflect": 0.99,
+      "noKBCrit": 0.957,
+      "pCrit": 0.9375,
+      "doubleCrit": 0.8549,
+      "uppercut": 0.8559,
+      "sidesweep": 0.99,
+      "backsweep": 0.483,
+      "fallingSprintHit": 0.8546,
+      "followupSweep": 0.6015,
+      "sHoldDeflect": 0.8815,
+      "pickHit": 0.99,
+      "strafe": 0.5219,
+      "straightLine": 0.98
+    },
+    "bucketStats": {
+      "fast_trade": {
+        "wins": 3.23,
+        "losses": 8.99
+      },
+      "delayed_combo": {
+        "wins": 0,
+        "losses": 0
+      },
+      "crit_chain": {
+        "wins": 0.13,
+        "losses": 2.14
+      },
+      "deflect_strafe": {
+        "wins": 0,
+        "losses": 0
+      }
+    },
+    "roundsFought": 9,
+    "totalTradesWon": 119,
+    "totalTradesLost": 97,
+    "updatedAt": 1797560026589
+  }
+}
