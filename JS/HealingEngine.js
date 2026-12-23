@@ -5,7 +5,7 @@
  */
 
 const { Vec3 } = require('vec3');
-const { canConsumeGap } = require('./CombatInvariants.js');
+const { canConsumeGap, isAxeItemName, shouldTriggerBand4Pot } = require('./CombatInvariants.js');
 
 function normalizeAngle(rad) {
   let a = rad;
@@ -76,6 +76,7 @@ class HealingEngine {
     this.eatStartTick = 0;
     this.eatStartAbsorption = 0;
     this.eatStartGapCount = 0;
+    this.eatStartItemName = '';
     this.eatSlotIndex = -1;
     this.eatRestoreSlot = -1;
     this.eatInitiatedUsing = false;
@@ -84,12 +85,18 @@ class HealingEngine {
     this.postEatBufferUntil = 0;
     this.committedToGapUntil = 0;
     this.committedToGapStartedAt = 0;
+    this.committedToGapFirstStartedAt = 0;
     this.postGapCooldownUntil = 0;
     this.gapRetryBackoffUntil = 0;
     this.lastEscapeYaw = null;
     this.eatEscapeYaw = null;
     this.kbWaitActive = false;
     this.kbBoostUntil = 0;
+    this.effectObservedAt = new Map();
+    this.loggedEffectsAfterGap = false;
+    this.lastEnemyHeldPotName = '';
+    this.lastEnemyPotThrowAt = 0;
+    this.lastEnemyPotSwingSeenAt = 0;
 
     // Gap Punish (Rule I: enemy gaps < 2.6m -> 3 crits -> 1 falling sprint hit -> own gap if hurt)
     this.gapPunishUntil = 0;
@@ -113,6 +120,7 @@ class HealingEngine {
     this.potThrowsDone = 0;
     this.potFollowWithGap = false;
     this.lastPotSentAt = 0;
+    this.lastThrownPotSlot = -1;
 
     // Smooth-aimed defensive cobweb placement state
     this.pendingCobweb = null;
@@ -241,7 +249,7 @@ class HealingEngine {
           const active = (entry.value & 1) !== 0;
           if (active) {
             this.eatInitiatedUsing = true;
-          } else if (this.phase === 'EATING_GAP' && this.eatInitiatedUsing && now - this.eatStartedAt >= 1350) {
+          } else if (this.phase === 'EATING_GAP' && this.eatInitiatedUsing && now - this.eatStartedAt >= 1550) {
             this.serverMetadataStopAt = now;
           }
         }
@@ -262,6 +270,11 @@ class HealingEngine {
   }
 
   reset() {
+    if (this.isBotUsingItem()) {
+      try {
+        this.bot.deactivateItem?.();
+      } catch (_) {}
+    }
     this.recentDamageEvents = [];
     this.lastObservedEffectiveHp = null;
     this.absorptionAmount = 0;
@@ -275,10 +288,12 @@ class HealingEngine {
     this.eatHand = 'mainhand';
     this.eatStartedAt = 0;
     this.eatStartTick = 0;
+    this.eatStartItemName = '';
     this.eatInitiatedUsing = false;
     this.postEatBufferUntil = 0;
     this.committedToGapUntil = 0;
     this.committedToGapStartedAt = 0;
+    this.committedToGapFirstStartedAt = 0;
     this.postGapCooldownUntil = 0;
     this.gapRetryBackoffUntil = 0;
     this.lastSatGapAt = 0;
@@ -286,6 +301,11 @@ class HealingEngine {
     this.eatEscapeYaw = null;
     this.kbWaitActive = false;
     this.kbBoostUntil = 0;
+    this.effectObservedAt?.clear?.();
+    this.lastEnemyHeldPotName = '';
+    this.lastEnemyPotThrowAt = 0;
+    this.lastEnemyPotSwingSeenAt = 0;
+    this.lastThrownPotSlot = -1;
     this.gapPunishUntil = 0;
     this.gapPunishStartedAt = 0;
     this.gapPunishLastSeenEatingAt = 0;
@@ -308,36 +328,41 @@ class HealingEngine {
   }
 
   notifyBotHurt(now = Date.now()) {
-    if (!this.hasAnyHealingItems()) {
-      this.kbWaitActive = false;
-      this.kbBoostUntil = 0;
-      this.committedToGapUntil = 0;
-      this.committedToGapStartedAt = 0;
-      return;
-    }
-    if (this.kbWaitActive || (this.committedToGapUntil > now && this.phase === 'IDLE')) {
-      this.kbWaitActive = false;
-      this.kbBoostUntil = Math.max(this.kbBoostUntil, now + 480);
-      const invCheck = this.getInventoryCounts();
-      const hpNow = typeof this.bot.health === 'number' ? this.bot.health : 20;
-      const gapGate = canConsumeGap({
-        now,
-        lastGapEndedAt: this.lastGapEndedAt,
-        postGapCooldownUntil: this.postGapCooldownUntil,
-        cancelBackoffUntil: this.gapRetryBackoffUntil,
-        hp: hpNow,
-        absorption: this.getBotAbsorption(),
-        regenBonus: this.getRegenIIBonus(),
-        hasSplashPots: (invCheck.splashPotCount || 0) > 0,
-        emergency: hpNow <= 10.0,
-      });
-      if (this.getBestGapItem() && gapGate.ok) {
-        this.committedToGapStartedAt = now;
-        this.committedToGapUntil = Math.max(this.committedToGapUntil, now + 2600);
-      } else {
+      if (!this.hasAnyHealingItems()) {
+        this.kbWaitActive = false;
+        this.kbBoostUntil = 0;
         this.committedToGapUntil = 0;
         this.committedToGapStartedAt = 0;
+        this.committedToGapFirstStartedAt = 0;
+        return;
       }
+      if (this.kbWaitActive || (this.committedToGapUntil > now && this.phase === 'IDLE')) {
+        this.kbWaitActive = false;
+        this.kbBoostUntil = Math.max(this.kbBoostUntil, now + 480);
+        const invCheck = this.getInventoryCounts();
+        const hpNow = typeof this.bot.health === 'number' ? this.bot.health : 20;
+        const gapGate = canConsumeGap({
+          now,
+          lastGapEndedAt: this.lastGapEndedAt,
+          postGapCooldownUntil: this.postGapCooldownUntil,
+          cancelBackoffUntil: this.gapRetryBackoffUntil,
+          hp: hpNow,
+          absorption: this.getBotAbsorption(),
+          regenBonus: this.getRegenIIBonus(),
+          hasSplashPots: (invCheck.splashPotCount || 0) > 0,
+          emergency: hpNow <= 10.0,
+        });
+        const firstStart = this.committedToGapFirstStartedAt || now;
+        const maxDisengageUntil = firstStart + 4200;
+        if (this.getBestGapItem() && gapGate.ok && now < maxDisengageUntil) {
+          this.committedToGapFirstStartedAt = firstStart;
+          this.committedToGapStartedAt = now;
+          this.committedToGapUntil = Math.min(maxDisengageUntil, Math.max(this.committedToGapUntil, now + 2600));
+        } else {
+          this.committedToGapUntil = 0;
+          this.committedToGapStartedAt = 0;
+          this.committedToGapFirstStartedAt = 0;
+        }
       if (this.combat?.ai) {
         this.combat.ai.flyoutUntil = 0;
       }
@@ -420,8 +445,9 @@ class HealingEngine {
     const delta = this.lastObservedEffectiveHp - curEff;
     if (delta > 0.05 && delta < 30) {
       this.recentDamageEvents.push({ at: now, dmg: delta });
-      // Detect likely Strength II if a single blow hits hard
-      if (delta >= 6.5) {
+      // Detect likely Strength II only when damage coincides with a recent PvP hit (not fall/fire damage)
+      const recentPvpHit = (this.combat?.lastHurtAt || 0) > 0 && now - this.combat.lastHurtAt <= 350;
+      if (delta >= 6.5 && recentPvpHit) {
         this.detectedEnemyStrengthUntil = Math.max(this.detectedEnemyStrengthUntil, now + 30000);
       }
     }
@@ -496,18 +522,35 @@ class HealingEngine {
     return null;
   }
 
-  getRegenIIBonus() {
+  getEffectRemainingTicks(entity, effect, now = Date.now()) {
+    if (!effect) return 0;
+    const rawDuration = Number(effect.duration ?? 0);
+    if (rawDuration <= 0) return 0;
+    const key = `${entity?.id ?? 'self'}:${effect.id ?? '?'}:${effect.amplifier ?? 0}:${rawDuration}`;
+    let seenAt = this.effectObservedAt.get(key);
+    if (!seenAt) {
+      seenAt = now;
+      this.effectObservedAt.set(key, seenAt);
+      if (this.effectObservedAt.size > 32) {
+        const firstKey = this.effectObservedAt.keys().next().value;
+        this.effectObservedAt.delete(firstKey);
+      }
+    }
+    return Math.max(0, rawDuration - (now - seenAt) / 50);
+  }
+
+  getRegenIIBonus(now = Date.now()) {
     const regenEffect = this.findEntityEffect(this.bot?.entity, 'regeneration', this.regenEffectId, [10, 9]);
     if (!regenEffect) return 0;
     const amplifier = Number(regenEffect.amplifier ?? 0);
-    const durationTicks = Number(regenEffect.duration ?? 0);
+    const remainingTicks = this.getEffectRemainingTicks(this.bot?.entity, regenEffect, now);
     // Regeneration II = amplifier >= 1, remaining duration > 3.0s (> 60 ticks)
-    return amplifier >= 1 && durationTicks > 60 ? 4.0 : 0.0;
+    return amplifier >= 1 && remainingTicks > 60 ? 4.0 : 0.0;
   }
 
   hasEnemyStrengthII(ctx, now) {
     const strEffect = this.findEntityEffect(ctx.targetEntity, 'strength', this.strengthEffectId, [5, 4]);
-    if (strEffect && Number(strEffect.amplifier ?? 0) >= 1 && Number(strEffect.duration ?? 0) > 0) {
+    if (strEffect && Number(strEffect.amplifier ?? 0) >= 1 && this.getEffectRemainingTicks(ctx.targetEntity, strEffect, now) > 0) {
       return true;
     }
     return now < this.detectedEnemyStrengthUntil;
@@ -520,19 +563,20 @@ class HealingEngine {
   getEnemyEatingOrPottingState(ctx) {
     const te = ctx.targetEntity;
     if (!te) return { isEating: false, isPotting: false };
+    const now = ctx.now || Date.now();
     const handFlags = Number(te.metadata?.[8] ?? 0);
     const using = (handFlags & 0x01) !== 0;
     const activeOffhand = (handFlags & 0x02) !== 0;
-    const activeItemName = activeOffhand
-      ? te.equipment?.[1]?.name || ''
-      : te.equipment?.[0]?.name || te.heldItem?.name || '';
+    const mainName = te.equipment?.[0]?.name || te.heldItem?.name || '';
+    const offName = te.equipment?.[1]?.name || '';
+    const activeItemName = activeOffhand ? offName : mainName;
 
-    const isGap = using && (activeItemName.includes('golden_apple') || activeItemName.includes('potion'));
+    const isGap = using && (activeItemName.includes('golden_apple') || activeItemName === 'potion');
     const isConsumable =
       using &&
       Boolean(activeItemName) &&
       (isGap ||
-        activeItemName.includes('apple') ||
+        activeItemName === 'apple' ||
         activeItemName.includes('cooked_') ||
         activeItemName.includes('steak') ||
         activeItemName.includes('porkchop') ||
@@ -541,15 +585,43 @@ class HealingEngine {
         activeItemName.includes('bread') ||
         activeItemName.includes('carrot') ||
         activeItemName.includes('potato') ||
-        activeItemName.includes('melon') ||
+        activeItemName.includes('melon_slice') ||
         activeItemName.includes('berries') ||
-        activeItemName.includes('bottle') ||
-        activeItemName.includes('bucket') ||
+        activeItemName === 'honey_bottle' ||
+        activeItemName === 'milk_bucket' ||
         activeItemName.includes('stew') ||
         activeItemName.includes('soup') ||
-        activeItemName.includes('chorus_fruit') ||
-        activeItemName.includes('kelp'));
-    const isPotting = activeItemName.includes('splash_potion');
+        activeItemName === 'chorus_fruit' ||
+        activeItemName === 'dried_kelp');
+
+    // Only count splash potion as "potting" when actually thrown (not just held in hotbar)
+    const holdingPotNow = mainName.includes('splash_potion') || offName.includes('splash_potion');
+    const enemySwingAt = this.combat?.ai?.lastTargetSwingAt || 0;
+    if (holdingPotNow && enemySwingAt > this.lastEnemyPotSwingSeenAt && now - enemySwingAt <= 350) {
+      this.lastEnemyPotSwingSeenAt = enemySwingAt;
+      this.lastEnemyPotThrowAt = now;
+    }
+    if (!holdingPotNow && this.lastEnemyHeldPotName && enemySwingAt > 0 && now - enemySwingAt <= 350) {
+      this.lastEnemyPotThrowAt = now;
+    }
+    this.lastEnemyHeldPotName = holdingPotNow ? (mainName.includes('splash_potion') ? mainName : offName) : '';
+
+    let potEntityNearEnemy = false;
+    if (te.position && this.bot?.entities) {
+      for (const ent of Object.values(this.bot.entities)) {
+        if (!ent || !ent.position) continue;
+        const eName = String(ent.name || '').toLowerCase();
+        if (eName === 'potion' || eName === 'splash_potion' || eName === 'thrown_potion') {
+          if (ent.position.distanceTo(te.position) <= 2.5) {
+            potEntityNearEnemy = true;
+            this.lastEnemyPotThrowAt = now;
+            break;
+          }
+        }
+      }
+    }
+
+    const isPotting = potEntityNearEnemy || (this.lastEnemyPotThrowAt > 0 && now - this.lastEnemyPotThrowAt <= 350);
     return {
       isEating: Boolean(isConsumable),
       isPotting: Boolean(isPotting),
@@ -614,10 +686,12 @@ class HealingEngine {
     return invGap;
   }
 
-  getTotalGapCountInSlot(slotIndex) {
-    if (slotIndex < 0) return 0;
+  getTotalGapCountInSlot(slotIndex, expectedName = null) {
+    if (slotIndex < 0) return null;
     const item = this.bot?.inventory?.slots?.[slotIndex];
-    if (!item?.name?.includes('golden_apple')) return 0;
+    if (!item) return 0;
+    if (expectedName && item.name !== expectedName) return null;
+    if (!item.name?.includes('golden_apple')) return null;
     return item.count || 1;
   }
 
@@ -684,6 +758,7 @@ class HealingEngine {
     const wasDisengaging = this.committedToGapUntil > 0;
     this.committedToGapUntil = 0;
     this.committedToGapStartedAt = 0;
+    this.committedToGapFirstStartedAt = 0;
     this.kbWaitActive = false;
     this.kbBoostUntil = 0;
     this.pendingCobweb = null;
@@ -707,6 +782,7 @@ class HealingEngine {
     this.eatStartAbsorption = this.getBotAbsorption();
     this.eatStartedAt = now;
     this.eatStartTick = this.combat?.tickCount ?? 0;
+    this.eatStartItemName = gap.name || 'golden_apple';
     this.eatInitiatedUsing = false;
     this.serverFinishedUseAt = 0;
     this.serverMetadataStopAt = 0;
@@ -751,7 +827,7 @@ class HealingEngine {
         if (this.phase === 'EATING_GAP') {
           const heldSlot = typeof this.bot.quickBarSlot === 'number' ? 36 + this.bot.quickBarSlot : -1;
           this.eatSlotIndex = heldSlot;
-          this.eatStartGapCount = this.getTotalGapCountInSlot(heldSlot);
+          this.eatStartGapCount = this.getTotalGapCountInSlot(heldSlot, this.eatStartItemName) ?? 0;
           this.bot.activateItem(false);
         }
       })
@@ -776,8 +852,10 @@ class HealingEngine {
     }
     this.phase = 'IDLE';
     this.eatHand = 'mainhand';
+    this.eatStartItemName = '';
     this.committedToGapUntil = 0;
     this.committedToGapStartedAt = 0;
+    this.committedToGapFirstStartedAt = 0;
     this.eatEscapeYaw = null;
     this.lastEscapeYaw = null;
     this.kbWaitActive = false;
@@ -794,6 +872,13 @@ class HealingEngine {
   completeGapZeroTick(now = Date.now()) {
     const wasOffhand = this.eatHand === 'offhand';
     this.combat?.debugLog?.('HEAL', `GAP_COMPLETE_ZERO_TICK (${wasOffhand ? 'offhand' : 'mainhand'}, elapsed=${now - this.eatStartedAt}ms)`);
+    if (!this.loggedEffectsAfterGap && this.bot?.entity?.effects) {
+      this.loggedEffectsAfterGap = true;
+      const effSummary = Object.entries(this.bot.entity.effects)
+        .map(([k, v]) => `${k}:amp=${v?.amplifier ?? '?'},dur=${v?.duration ?? '?'}`)
+        .join(' ');
+      this.combat?.debugLog?.('HEAL_DEBUG', `POST_GAP_EFFECTS regenId=${this.regenEffectId} strId=${this.strengthEffectId} [${effSummary}]`);
+    }
     try {
       if (this.isBotUsingItem()) {
         this.bot.deactivateItem();
@@ -801,8 +886,10 @@ class HealingEngine {
     } catch (_) {}
     this.phase = 'IDLE';
     this.eatHand = 'mainhand';
+    this.eatStartItemName = '';
     this.committedToGapUntil = 0;
     this.committedToGapStartedAt = 0;
+    this.committedToGapFirstStartedAt = 0;
     this.eatEscapeYaw = null;
     this.lastEscapeYaw = null;
     this.kbWaitActive = false;
@@ -827,7 +914,8 @@ class HealingEngine {
    */
   startVectoredSplashPot(ctx, { bodyBlocked = false, doublePot = false, followWithGap = false } = {}) {
     const now = ctx?.now || Date.now();
-    if (this.potPhase !== 'IDLE' || now < this.potCooldownUntil) return true;
+    if (this.potPhase !== 'IDLE') return true;
+    if (now < this.potCooldownUntil) return false;
 
     const pots = this.bot?.utils?.getSplashHealingPotions?.() || [];
     if (pots.length === 0) return false;
@@ -841,6 +929,7 @@ class HealingEngine {
     this.potBodyBlocked = Boolean(bodyBlocked);
     this.potDoubleQueued = Boolean(doublePot && pots.length >= 2);
     this.potThrowsDone = 0;
+    this.lastThrownPotSlot = -1;
     this.potFollowWithGap = Boolean(followWithGap);
 
     if (this.potBodyBlocked) {
@@ -970,9 +1059,14 @@ class HealingEngine {
     }
 
     if (this.potPhase === 'THROWING') {
-      const pots = this.bot?.utils?.getSplashHealingPotions?.() || [];
+      const allPots = this.bot?.utils?.getSplashHealingPotions?.() || [];
+      const pots = this.lastThrownPotSlot >= 0
+        ? allPots.filter((p) => p.slot !== this.lastThrownPotSlot)
+        : allPots;
+      const heldSlot = typeof this.bot.quickBarSlot === 'number' ? 36 + this.bot.quickBarSlot : -1;
       const heldName = this.bot.heldItem?.name || '';
-      if (!heldName.includes('splash_potion')) {
+      const heldAlreadyThrown = this.lastThrownPotSlot >= 0 && heldSlot === this.lastThrownPotSlot;
+      if (!heldName.includes('splash_potion') || heldAlreadyThrown) {
         if (pots.length === 0) {
           this.finishPotSequence(now);
           return false;
@@ -992,17 +1086,20 @@ class HealingEngine {
 
       if (now - this.lastPotSentAt >= 110) {
         this.lastPotSentAt = now;
+        this.lastThrownPotSlot = heldSlot;
         this.bot.activateItem(false);
         this.bot.deactivateItem();
         this.potThrowsDone += 1;
         const hp = typeof this.bot.health === 'number' ? this.bot.health : 20;
         this.combat?.debugLog?.('HEAL', `POT_THROWN #${this.potThrowsDone} (hp=${hp.toFixed(1)})`);
 
-        const stillCritical = dangerScore >= tCrit || hp <= 7.5;
+        const stillCritical = hp <= 7.5;
         const shouldThrowSecond = !this.potFollowWithGap && (this.potDoubleQueued || stillCritical);
-        if (shouldThrowSecond && this.potThrowsDone < 2 && pots.length >= 2) {
+        const remainingOtherPots = allPots.filter((p) => p.slot !== this.lastThrownPotSlot);
+        if (shouldThrowSecond && this.potThrowsDone < 2 && remainingOtherPots.length >= 1) {
+          const botPing = this.combat?.getBotPing?.() || 0;
           this.potPhase = 'TURN_JUMP';
-          this.potThrowAt = now + 150; // Wait 3 ticks so sprint-jump carries forward into 2nd pot throw
+          this.potThrowAt = now + Math.max(150, botPing + 60);
           return true;
         }
         this.potPhase = 'RESTORE';
@@ -1030,6 +1127,7 @@ class HealingEngine {
     this.potBodyBlocked = false;
     this.potDoubleQueued = false;
     this.potFollowWithGap = false;
+    this.lastThrownPotSlot = -1;
     this.potCooldownUntil = now + 260;
     if (this.bot.utils) this.bot.utils.isPotting = false;
     if (this.phase === 'POTTING') this.phase = 'IDLE';
@@ -1053,6 +1151,12 @@ class HealingEngine {
         this.gapPunishUntil = 0;
         this.gapPunishReadyToEatUntil = now + 1800;
       }
+    }
+  }
+
+  rollbackBotCombatHit(wasCrit, now = Date.now()) {
+    if (wasCrit && this.gapPunishCrits > 0 && now < this.gapPunishUntil + 600) {
+      this.gapPunishCrits = Math.max(0, this.gapPunishCrits - 1);
     }
   }
 
@@ -1152,7 +1256,7 @@ class HealingEngine {
     const inv = this.getInventoryCounts();
 
     const enemyHeldName = this.getEnemyHeldName(ctx.targetEntity);
-    const enemyHoldingAxe = Boolean(enemyHeldName.includes('axe') && !enemyHeldName.includes('pickaxe'));
+    const enemyHoldingAxe = isAxeItemName(enemyHeldName);
     const shieldOnCooldown = now < this.shieldCooldownUntil;
 
     const offHandItem = this.bot.inventory?.slots?.[45] || null;
@@ -1181,9 +1285,12 @@ class HealingEngine {
     const reach = Number.isFinite(ctx.reachDist) ? ctx.reachDist : dist;
     const enemyState = this.getEnemyEatingOrPottingState(ctx);
     const enemyApproaching = this.combat?.ai?.isTargetApproaching?.(ctx.botPos, ctx.targetEntity, ctx.targetVel) ?? false;
-    const enemyRetreating =
+    const hitRecentlyMs = now - (this.combat?.lastHitLandedOnTarget || 0);
+    const notJustKnockback = Boolean(ctx.targetFacingAway || hitRecentlyMs >= 650 || (ctx.targetOnGround && hitRecentlyMs > 320));
+    const rawEnemyRetreating =
       Boolean(ctx.targetRetreating) ||
       (this.combat?.ai?.isTargetRetreating?.(ctx.botPos, ctx.targetEntity, ctx.targetVel) ?? false);
+    const enemyRetreating = Boolean(rawEnemyRetreating && notJustKnockback);
 
     let proximityFactor = 1.0;
     if (dist < 2.4 && enemyApproaching) {
@@ -1213,7 +1320,7 @@ class HealingEngine {
         (botInCobweb && dist < 3.5 && hp <= 12.0)
     );
 
-    if (lethalPopCheck && inv.totemCount > 0) {
+    if (lethalPopCheck && inv.totemCount > 0 && !(this.phase === 'EATING_GAP' && this.eatHand === 'offhand')) {
       this.triggerOffhandEquip('totem');
     } else if (dangerScore < 0.60 && !lethalPopCheck) {
       if (
@@ -1274,12 +1381,14 @@ class HealingEngine {
       if (this.phase === 'EATING_GAP') {
         const eatElapsedMs = now - this.eatStartedAt;
         const curAbs = this.getBotAbsorption();
-        const curSlotCount = this.eatSlotIndex >= 0 ? this.getTotalGapCountInSlot(this.eatSlotIndex) : 0;
+        const curSlotCount = this.eatSlotIndex >= 0
+          ? this.getTotalGapCountInSlot(this.eatSlotIndex, this.eatStartItemName)
+          : null;
         const justConsumedLastGap =
           (this.serverFinishedUseAt >= this.eatStartedAt && eatElapsedMs >= 1100) ||
-          (this.serverMetadataStopAt >= this.eatStartedAt && eatElapsedMs >= 1350) ||
+          (this.serverMetadataStopAt >= this.eatStartedAt && eatElapsedMs >= 1550) ||
           (curAbs > this.eatStartAbsorption + 0.05 && eatElapsedMs >= 1100) ||
-          (this.eatSlotIndex >= 0 && this.eatStartGapCount > 0 && curSlotCount < this.eatStartGapCount && eatElapsedMs >= 1150);
+          (curSlotCount !== null && this.eatStartGapCount > 0 && curSlotCount < this.eatStartGapCount && eatElapsedMs >= 1150);
         if (justConsumedLastGap) {
           this.completeGapZeroTick(now);
         } else {
@@ -1418,8 +1527,9 @@ class HealingEngine {
         emergency: band >= 4 || hp <= 10.0,
       }).ok;
       if (commitAllowed) {
+        this.committedToGapFirstStartedAt = this.committedToGapFirstStartedAt || now;
         this.committedToGapStartedAt = now;
-        this.committedToGapUntil = now + 2600;
+        this.committedToGapUntil = Math.min(this.committedToGapFirstStartedAt + 4200, now + 2600);
       }
 
       const effectiveAllowWeb = allowWeb || (tryWeb && !kbBoostActive && this.tryPlaceDefensiveCobweb(ctx));
@@ -1471,19 +1581,21 @@ class HealingEngine {
       const eatElapsedMs = now - this.eatStartedAt;
       const eatTicks = (this.combat?.tickCount ?? 0) - this.eatStartTick;
       const curAbs = this.getBotAbsorption();
-      const curSlotCount = this.eatSlotIndex >= 0 ? this.getTotalGapCountInSlot(this.eatSlotIndex) : 0;
+      const curSlotCount = this.eatSlotIndex >= 0
+        ? this.getTotalGapCountInSlot(this.eatSlotIndex, this.eatStartItemName)
+        : null;
       const stackDecremented =
-        this.eatSlotIndex >= 0 &&
+        curSlotCount !== null &&
         this.eatStartGapCount > 0 &&
         curSlotCount < this.eatStartGapCount &&
         eatElapsedMs >= 1150;
       const spectraStoppedUsing =
-        this.eatInitiatedUsing && !this.bot?.spectra?.state?.using && eatElapsedMs >= 1450;
+        this.eatInitiatedUsing && !this.bot?.spectra?.state?.using && eatElapsedMs >= 1550;
 
       // Rule III: Server-Confirmed Zero-Tick Fast-Gapping
       const serverConfirmed =
         (this.serverFinishedUseAt >= this.eatStartedAt && eatElapsedMs >= 1100) ||
-        (this.serverMetadataStopAt >= this.eatStartedAt && eatElapsedMs >= 1350) ||
+        (this.serverMetadataStopAt >= this.eatStartedAt && eatElapsedMs >= 1550) ||
         (curAbs > this.eatStartAbsorption + 0.05 && eatElapsedMs >= 1100) ||
         stackDecremented ||
         spectraStoppedUsing;
@@ -1498,16 +1610,18 @@ class HealingEngine {
         eatTicks >= 1 &&
         enemyWeaponReady &&
         ((dist < 2.15 && (singleHitLethal || hp <= 6.5)) ||
-          (dist < 2.4 && dangerScore >= tCrit + 0.15));
+          (dist < 2.4 && dangerScore >= tCrit + 0.15 && hp <= 10.5));
 
       if (emergencyBreach) {
         this.cancelGap('emergency_breach_band4');
         if (inv.totemCount > 0) this.triggerOffhandEquip('totem');
-        if (inv.splashPotCount > 0) {
+        if (
+          inv.splashPotCount > 0 &&
           this.startVectoredSplashPot(ctx, {
             bodyBlocked: hp <= 4.0 && dist < 2.2,
-            doublePot: dangerScore >= tCrit && inv.splashPotCount >= 2,
-          });
+            doublePot: shouldTriggerBand4Pot({ hp, dangerScore, tCrit, singleHitLethal, botInCobweb }).doublePot && inv.splashPotCount >= 2,
+          })
+        ) {
           return emitPotting();
         }
       } else if (eatElapsedMs > 2350) {
@@ -1534,6 +1648,7 @@ class HealingEngine {
       if (hp > 13.0 && isWinningTrade && !lethalPopCheck) {
         this.committedToGapUntil = 0;
         this.committedToGapStartedAt = 0;
+        this.committedToGapFirstStartedAt = 0;
         this.lastEscapeYaw = null;
         this.kbWaitActive = false;
         this.kbBoostUntil = 0;
@@ -1541,11 +1656,15 @@ class HealingEngine {
         if (hp <= 6.0 && dist < 2.2 && inv.splashPotCount > 0) {
           this.committedToGapUntil = 0;
           this.committedToGapStartedAt = 0;
-          this.startVectoredSplashPot(ctx, {
-            bodyBlocked: true,
-            doublePot: inv.splashPotCount >= 2,
-          });
-          return emitPotting();
+          this.committedToGapFirstStartedAt = 0;
+          if (
+            this.startVectoredSplashPot(ctx, {
+              bodyBlocked: true,
+              doublePot: inv.splashPotCount >= 2,
+            })
+          ) {
+            return emitPotting();
+          }
         }
 
         const remainingMs = this.committedToGapUntil - now;
@@ -1561,6 +1680,7 @@ class HealingEngine {
     } else if (now >= this.committedToGapUntil) {
       this.committedToGapUntil = 0;
       this.committedToGapStartedAt = 0;
+      this.committedToGapFirstStartedAt = 0;
       this.lastEscapeYaw = null;
       if (now >= this.kbBoostUntil) {
         this.kbBoostUntil = 0;
@@ -1709,11 +1829,14 @@ class HealingEngine {
           return emit({ action: 'pearl_hook' });
         }
         const webPotHp = isWinningTrade ? 10.0 : 12.5;
-        if (inv.splashPotCount > 0 && hp <= webPotHp) {
+        if (
+          inv.splashPotCount > 0 &&
+          hp <= webPotHp &&
           this.startVectoredSplashPot(ctx, {
             bodyBlocked: true,
             doublePot: hp <= 6.5 && inv.splashPotCount >= 2,
-          });
+          })
+        ) {
           return emitPotting();
         }
         return emit({ action: 'melee' });
@@ -1748,11 +1871,14 @@ class HealingEngine {
         return emitDisengage('band3_create_window', false, { commitGap: true, tryWeb: true });
       }
 
-      if (inv.splashPotCount > 0 && hp <= 9.5) {
+      if (
+        inv.splashPotCount > 0 &&
+        hp <= 9.5 &&
         this.startVectoredSplashPot(ctx, {
           bodyBlocked: hp <= 4.0 && dist < 2.2,
           doublePot: false,
-        });
+        })
+      ) {
         return emitPotting();
       }
 
@@ -1771,8 +1897,8 @@ class HealingEngine {
       return emit({ action: 'melee' });
     }
 
-    const urgentBand4Heal = hp <= 10.0 || dangerScore >= tCrit + 0.25 || singleHitLethal;
-    if (!urgentBand4Heal) {
+    const band4Pot = shouldTriggerBand4Pot({ hp, dangerScore, tCrit, singleHitLethal, botInCobweb });
+    if (!band4Pot.urgentHeal) {
       return emit({ action: 'melee' });
     }
 
@@ -1781,11 +1907,13 @@ class HealingEngine {
       if (this.hooks.tryPearlEscape(ctx)) {
         return emit({ action: 'pearl_hook' });
       }
-      if (inv.splashPotCount > 0) {
+      if (
+        inv.splashPotCount > 0 &&
         this.startVectoredSplashPot(ctx, {
           bodyBlocked: true,
-          doublePot: inv.splashPotCount >= 2 && (hp <= 7.5 || dangerScore >= tCrit + 0.25),
-        });
+          doublePot: inv.splashPotCount >= 2 && band4Pot.doublePot,
+        })
+      ) {
         return emitPotting();
       }
       return emit({ action: 'melee' });
@@ -1795,12 +1923,15 @@ class HealingEngine {
       // GAPPLES ARE BANNED inside < 3.5m!
       if (inv.splashPotCount > 0) {
         const isCase2BodyBlocked = hp <= 4.0 && dist < 2.2;
-        const shouldDoublePot = inv.splashPotCount >= 2 && (hp <= 7.5 || dangerScore >= tCrit + 0.25);
-        this.startVectoredSplashPot(ctx, {
-          bodyBlocked: isCase2BodyBlocked,
-          doublePot: shouldDoublePot,
-        });
-        return emitPotting();
+        const shouldDoublePot = inv.splashPotCount >= 2 && band4Pot.doublePot;
+        if (
+          this.startVectoredSplashPot(ctx, {
+            bodyBlocked: isCase2BodyBlocked,
+            doublePot: shouldDoublePot,
+          })
+        ) {
+          return emitPotting();
+        }
       }
 
       // 0 Splash Pots remaining -> Pearl stub, then cobweb / KB stall disengage only if gap allowed
@@ -1818,12 +1949,15 @@ class HealingEngine {
     }
 
     // dist >= 3.5m in Band 4
-    if (hp <= 8.0 && inv.splashPotCount > 0) {
+    if (
+      hp <= 8.0 &&
+      inv.splashPotCount > 0 &&
       this.startVectoredSplashPot(ctx, {
         bodyBlocked: false,
         doublePot: false,
         followWithGap: inv.gapCount > 0 && canGapEmergency,
-      });
+      })
+    ) {
       return emitPotting();
     }
 

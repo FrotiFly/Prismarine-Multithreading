@@ -57,6 +57,7 @@ function canExecuteSwordAttack({
   sprintResyncStage = 'ok',
   justStoppedSprintThisTick = false,
   justStartedSprintThisTick = false,
+  canSprint = true,
 } = {}) {
   if (
     !isShieldDisableSwap &&
@@ -75,7 +76,7 @@ function canExecuteSwordAttack({
     return { ok: true, reason: null };
   }
 
-  if (!isShieldDisableSwap) {
+  if (!isShieldDisableSwap && canSprint) {
     if (sprintResyncStage === 'need_stop') {
       return { ok: false, reason: 'sprint_resync_stop' };
     }
@@ -140,7 +141,8 @@ function sanitizeProfileStats(profile) {
   let lost = Math.max(0, Math.round(Number(copy.totalTradesLost) || 0));
 
   const effectiveRounds = Math.max(1, rounds || 1);
-  const maxPlausibleTotal = Math.max(120, effectiveRounds * 45);
+  // Only trim clearly corrupt inflation; never wipe a long single duel (e.g. 121+ trades).
+  const maxPlausibleTotal = Math.max(1200, effectiveRounds * 250);
   if (won + lost > maxPlausibleTotal) {
     const targetTotal = Math.max(rounds * 16, Math.min(effectiveRounds * 24, 320));
     const sum = won + lost;
@@ -282,7 +284,7 @@ function mergeProfilesWithDeltas(diskData = {}, memProfiles = new Map(), pending
       opponentEstimatedCooldown: memNewer
         ? (memProfile.opponentEstimatedCooldown || diskProfile.opponentEstimatedCooldown || 625)
         : (diskProfile.opponentEstimatedCooldown || memProfile.opponentEstimatedCooldown || 625),
-      jumpResetDetected: Boolean(memProfile.jumpResetDetected || diskProfile.jumpResetDetected),
+      jumpResetDetected: Boolean(memNewer ? memProfile.jumpResetDetected : diskProfile.jumpResetDetected),
       weights: mergedWeights,
       bucketStats: mergedBuckets,
       roundsFought: Math.max(memProfile.roundsFought || 0, (diskProfile.roundsFought || 0) + (delta.rounds || 0)),
@@ -514,6 +516,194 @@ function classifyHurtDeflectAction({
   return 'none';
 }
 
+function isAxeItemName(name) {
+  return typeof name === 'string' && name.endsWith('_axe');
+}
+
+function isSwordItemName(name) {
+  return typeof name === 'string' && name.endsWith('_sword');
+}
+
+function computeEvasiveStrafeSide(enemyAimOffset, fallbackSide = 'left') {
+  if (typeof enemyAimOffset !== 'number' || !Number.isFinite(enemyAimOffset)) {
+    return fallbackSide;
+  }
+  // Positive enemyAimOffset means enemy crosshair is off to our RIGHT, so cut LEFT (and vice versa).
+  return enemyAimOffset > 0 ? 'left' : 'right';
+}
+
+function computeHurtTimerRemaining({
+  now = 0,
+  botPing = 0,
+  lastConfirmedHitAt = 0,
+  lastHitLandedOnTarget = 0,
+  pendingSwingAt = 0,
+  hurtTimerMs = 500,
+  bufferMs = 15,
+} = {}) {
+  const safeBotPing = Math.max(0, Number(botPing) || 0);
+  // Target ping does not change when our next hit arrives relative to server hurt immunity.
+  const pingCompMs = Math.min(165, Math.floor(safeBotPing * 0.95));
+  const serverHurtElapsed = lastConfirmedHitAt > 0 ? now - lastConfirmedHitAt : Infinity;
+  const confirmedRem = Math.max(0, hurtTimerMs + bufferMs - pingCompMs - serverHurtElapsed);
+  const localPendingWindow = safeBotPing >= 65 ? 115 : 140;
+  if (pendingSwingAt > 0 && now - pendingSwingAt <= localPendingWindow) {
+    return Math.max(confirmedRem, localPendingWindow - (now - pendingSwingAt));
+  }
+  if (lastConfirmedHitAt > 0) {
+    return confirmedRem;
+  }
+  const elapsed = now - (lastHitLandedOnTarget || 0);
+  return Math.max(0, hurtTimerMs + bufferMs - Math.min(85, Math.floor(pingCompMs * 0.55)) - elapsed);
+}
+
+function isWantsCritMode(ctx) {
+  if (!ctx) return false;
+  return Boolean(
+    !ctx.useFallingSprintHit &&
+    !ctx.stayGroundedForTrade &&
+    (ctx.useAgroCritSpam ||
+      ctx.useFallingCritEntry ||
+      ctx.mode === 'crit' ||
+      ctx.mode === 'doubleCrit' ||
+      ctx.useLungeDCrit ||
+      ctx.useFlyoutCrit ||
+      ctx.useStrafeFlyoutCrit ||
+      ctx.useFlyoutLungeUppercut ||
+      ctx.useHopCrit ||
+      ctx.usePCrit ||
+      ctx.useUppercut)
+  );
+}
+
+function shouldRecalculateTargetMotion({
+  prevPos = null,
+  nextPos = null,
+  elapsedMs = 0,
+  maxStaleMs = 150,
+} = {}) {
+  if (!prevPos || !nextPos) return { recalc: true, staleDecay: false };
+  const movedDist = Math.hypot(
+    (nextPos.x || 0) - (prevPos.x || 0),
+    (nextPos.y || 0) - (prevPos.y || 0),
+    (nextPos.z || 0) - (prevPos.z || 0)
+  );
+  if (movedDist > 1e-4) {
+    return { recalc: true, staleDecay: false };
+  }
+  if (elapsedMs >= maxStaleMs) {
+    return { recalc: true, staleDecay: true };
+  }
+  return { recalc: false, staleDecay: false };
+}
+
+function isLikelyPvpHitOnBot({
+  hasTarget = false,
+  hurtDist = Infinity,
+  lastEnemySwingAgoMs = Infinity,
+} = {}) {
+  if (!hasTarget) return false;
+  return hurtDist <= 6.5 || lastEnemySwingAgoMs <= 500;
+}
+
+function isLikelyOurHitOnTarget({
+  hasPendingSwing = false,
+  pendingSwingAgeMs = Infinity,
+  whiffTimeoutMs = 400,
+  lastAttackAgoMs = Infinity,
+  targetDist = Infinity,
+} = {}) {
+  if (hasPendingSwing && pendingSwingAgeMs <= whiffTimeoutMs + 120) {
+    return true;
+  }
+  return lastAttackAgoMs <= 450 && targetDist <= 5.5;
+}
+
+function isConsumableItemName(name) {
+  if (typeof name !== 'string' || !name) return false;
+  const n = name.toLowerCase();
+  if (
+    n === 'bow' ||
+    n === 'crossbow' ||
+    n === 'trident' ||
+    n === 'shield' ||
+    n === 'spyglass' ||
+    n === 'goat_horn' ||
+    n === 'brush'
+  ) {
+    return false;
+  }
+  return Boolean(
+    n.includes('golden_apple') ||
+    n === 'apple' ||
+    n === 'potion' ||
+    n.includes('cooked_') ||
+    n.includes('steak') ||
+    n.includes('porkchop') ||
+    n.includes('mutton') ||
+    n.includes('chicken') ||
+    n.includes('bread') ||
+    n.includes('carrot') ||
+    n.includes('potato') ||
+    n.includes('melon_slice') ||
+    n.includes('berries') ||
+    n === 'honey_bottle' ||
+    n === 'milk_bucket' ||
+    n.includes('stew') ||
+    n.includes('soup') ||
+    n === 'chorus_fruit' ||
+    n === 'dried_kelp' ||
+    n === 'pumpkin_pie' ||
+    n === 'cookie'
+  );
+}
+
+function isLikelyJumpReset({
+  wasOnGround = false,
+  isOnGround = false,
+  velY = 0,
+  msSinceTargetHurt = Infinity,
+  horizSpeed = 0,
+  awayDot = 0,
+} = {}) {
+  if (!wasOnGround || isOnGround || velY <= 0.22 || msSinceTargetHurt >= 280) {
+    return false;
+  }
+  // Ordinary knockback launches victims backward at high horizontal speed (> ~0.20 blocks/tick away).
+  // A real sprint jump reset cancels most awayward KB or retains forward momentum.
+  if (awayDot >= 0.16) return false;
+  return horizSpeed < 0.22 || awayDot < 0.11;
+}
+
+function shouldTriggerBand4Pot({
+  hp = 20,
+  dangerScore = 0,
+  tCrit = 1.0,
+  singleHitLethal = false,
+  botInCobweb = false,
+} = {}) {
+  const hpSafeCeiling = botInCobweb ? 13.5 : 12.5;
+  const urgentHeal = Boolean(singleHitLethal || hp <= hpSafeCeiling);
+  const doublePot = Boolean(singleHitLethal || (hp <= 7.5 && dangerScore >= tCrit));
+  return { urgentHeal, doublePot };
+}
+
+function estimateTargetArmorReduction(equipment = []) {
+  if (!Array.isArray(equipment)) return 1.0;
+  let score = 0;
+  for (const item of equipment) {
+    const name = item?.name || '';
+    if (!name || !/(helmet|chestplate|leggings|boots)$/.test(name)) continue;
+    if (name.includes('netherite_')) score += 0.16;
+    else if (name.includes('diamond_')) score += 0.14;
+    else if (name.includes('iron_')) score += 0.09;
+    else if (name.includes('chainmail_') || name.includes('golden_')) score += 0.06;
+    else if (name.includes('leather_')) score += 0.04;
+  }
+  // Approximate vanilla melee damage fraction getting through armor + typical Protection enchants.
+  return clamp(1.0 - Math.min(0.68, score), 0.32, 1.0);
+}
+
 module.exports = {
   advanceSprintResyncStage,
   isValidSwordCharge,
@@ -528,4 +718,16 @@ module.exports = {
   computeHumanAimParams,
   shouldJumpWhileEating,
   classifyHurtDeflectAction,
+  isAxeItemName,
+  isSwordItemName,
+  computeEvasiveStrafeSide,
+  computeHurtTimerRemaining,
+  isWantsCritMode,
+  shouldRecalculateTargetMotion,
+  isLikelyPvpHitOnBot,
+  isLikelyOurHitOnTarget,
+  isConsumableItemName,
+  isLikelyJumpReset,
+  shouldTriggerBand4Pot,
+  estimateTargetArmorReduction,
 };

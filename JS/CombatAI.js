@@ -6,6 +6,11 @@ const {
   computeProfileSaveDelta,
   mergeProfilesWithDeltas,
   evaluateBucketStrategy,
+  isAxeItemName,
+  isSwordItemName,
+  isConsumableItemName,
+  isLikelyJumpReset,
+  estimateTargetArmorReduction,
 } = require('./CombatInvariants');
 
 const PROFILES_FILE = path.join(__dirname, '..', 'JSONS', 'opponent_profiles.json');
@@ -121,6 +126,7 @@ class CombatAI {
 
     // Persistent per-player playstyle & counter-adaptation memory (survives rounds, deaths, target switches & restarts)
     this.opponentProfiles = new Map();
+    this.liveTargetStates = new Map();
     this.activeProfileUsername = '';
     this.priorStyle = 'unknown';
     this.savedJumpResetPrior = false;
@@ -197,8 +203,8 @@ class CombatAI {
     }
   }
 
-  mergeIntoProfilesMap(diskData) {
-    return mergeProfilesWithDeltas(diskData, this.opponentProfiles, this.pendingDiskDeltas, MAX_SAVED_PROFILES);
+  mergeIntoProfilesMap(diskData, deltasSnapshot = this.pendingDiskDeltas) {
+    return mergeProfilesWithDeltas(diskData, this.opponentProfiles, deltasSnapshot, MAX_SAVED_PROFILES);
   }
 
   consumeFlushedDeltas(flushedSnapshot) {
@@ -221,6 +227,8 @@ class CombatAI {
 
   flushProfilesToDisk(sync = false) {
     if (!this.profileDirty) return;
+    if (!sync && this.savingProfilesToDisk) return;
+
     this.profileDirty = false;
     this.lastProfileSaveAt = Date.now();
     const tmpFile = `${PROFILES_FILE}.${process.pid}.${this.botIndex}.tmp`;
@@ -234,11 +242,12 @@ class CombatAI {
       try {
         const dir = path.dirname(PROFILES_FILE);
         if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-        const payload = JSON.stringify(this.mergeIntoProfilesMap(this.readProfilesFileSafe()), null, 2);
+        const payload = JSON.stringify(this.mergeIntoProfilesMap(this.readProfilesFileSafe(), snapshot), null, 2);
         fs.writeFileSync(tmpFile, payload, 'utf8');
         fs.renameSync(tmpFile, PROFILES_FILE);
         this.consumeFlushedDeltas(snapshot);
       } catch (_) {
+        this.profileDirty = true;
         try {
           if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
         } catch (_) {}
@@ -246,7 +255,6 @@ class CombatAI {
       return;
     }
 
-    if (this.savingProfilesToDisk) return;
     this.savingProfilesToDisk = true;
     (async () => {
       try {
@@ -257,11 +265,12 @@ class CombatAI {
           const raw = await fs.promises.readFile(PROFILES_FILE, 'utf8');
           if (raw && raw.trim()) diskData = JSON.parse(raw);
         } catch (_) {}
-        const payload = JSON.stringify(this.mergeIntoProfilesMap(diskData), null, 2);
+        const payload = JSON.stringify(this.mergeIntoProfilesMap(diskData, snapshot), null, 2);
         await fs.promises.writeFile(tmpFile, payload, 'utf8');
         await fs.promises.rename(tmpFile, PROFILES_FILE);
         this.consumeFlushedDeltas(snapshot);
       } catch (_) {
+        this.profileDirty = true;
         try {
           await fs.promises.unlink(tmpFile);
         } catch (_) {}
@@ -394,22 +403,48 @@ class CombatAI {
     const key = this.normalizeProfileKey(username);
     const activeKey = this.normalizeProfileKey(this.activeProfileUsername);
     if (activeKey && (activeKey !== key || opts.startNewRound)) {
-      this.saveActiveProfile(true);
+      this.liveTargetStates.set(activeKey, {
+        lastTargetSwingAt: this.lastTargetSwingAt,
+        targetShieldDisabledUntil: this.targetShieldDisabledUntil,
+        targetEstimatedHp: this.targetEstimatedHp,
+        targetLastReportedHp: this.targetLastReportedHp,
+        serverReportsHealth: this.serverReportsHealth,
+        targetWasUsingNonShield: this.targetWasUsingNonShield,
+        targetEatingStartedAt: this.targetEatingStartedAt,
+        recentDamageEvents: this.recentDamageEvents.slice(-16),
+      });
+      this.saveActiveProfile(false);
+      this.flushProfilesToDisk(false);
     }
 
     this.clearTransientRoundState();
     this.activeProfileUsername = username || '';
     if (!key) return;
 
-    // Refresh from disk in case another bot instance or prior session saved a newer profile for this player
-    const diskData = this.readProfilesFileSafe();
-    const diskProfile = diskData[key] ? sanitizeProfileStats(diskData[key]) : null;
-    const rawMem = this.opponentProfiles.get(key);
-    const memProfile = rawMem ? sanitizeProfileStats(rawMem) : null;
-    const profile =
-      diskProfile && (!memProfile || (diskProfile.updatedAt || 0) > (memProfile.updatedAt || 0))
-        ? diskProfile
-        : memProfile;
+    const savedLive = !opts.startNewRound ? this.liveTargetStates.get(key) : null;
+    if (savedLive) {
+      this.trackedTargetName = username;
+      this.lastTargetSwingAt = savedLive.lastTargetSwingAt || 0;
+      this.targetShieldDisabledUntil = savedLive.targetShieldDisabledUntil || 0;
+      this.targetEstimatedHp = savedLive.targetEstimatedHp ?? 20;
+      this.targetLastReportedHp = savedLive.targetLastReportedHp ?? 20;
+      this.serverReportsHealth = Boolean(savedLive.serverReportsHealth);
+      this.targetWasUsingNonShield = Boolean(savedLive.targetWasUsingNonShield);
+      this.targetEatingStartedAt = savedLive.targetEatingStartedAt || 0;
+      this.recentDamageEvents = Array.isArray(savedLive.recentDamageEvents) ? savedLive.recentDamageEvents.slice() : [];
+    } else {
+      this.lastTargetSwingAt = 0;
+      this.targetShieldDisabledUntil = 0;
+    }
+
+    // Use in-memory profiles during target switches to avoid sync disk I/O stalls in FFA/1vN
+    let memProfile = this.opponentProfiles.get(key);
+    memProfile = memProfile ? sanitizeProfileStats(memProfile) : null;
+    let profile = memProfile;
+    if (!profile) {
+      const diskData = this.readProfilesFileSafe();
+      profile = diskData[key] ? sanitizeProfileStats(diskData[key]) : null;
+    }
     if (profile) {
       this.opponentProfiles.set(key, profile);
       const base = this.createInitialWeights(this.botIndex);
@@ -453,6 +488,7 @@ class CombatAI {
 
   resetOpponentLog() {
     this.opponentProfiles.clear();
+    this.liveTargetStates.clear();
     this.pendingDiskDeltas.clear();
     this.activeProfileUsername = '';
     this.clearTransientRoundState();
@@ -531,7 +567,8 @@ class CombatAI {
         this.savedJumpResetPrior = false;
       }
       this.consecutiveFastCrits = wasCritHit ? this.consecutiveFastCrits + 1 : 0;
-      const estDmg = wasCritHit ? 4.4 : 2.8;
+      const armorMult = estimateTargetArmorReduction(this.combat?.target?.equipment);
+      const estDmg = (wasCritHit ? 9.0 : 6.0) * armorMult;
       this.targetEstimatedHp = clamp(this.targetEstimatedHp - estDmg, 0.5, 20);
       this.recentDamageEvents.push({ at: now, dmg: estDmg });
       if (this.recentDamageEvents.length > 16) this.recentDamageEvents.shift();
@@ -661,15 +698,21 @@ class CombatAI {
     }
 
     const enemyWeaponName = targetEntity?.equipment?.[0]?.name || targetEntity?.heldItem?.name;
-    if (enemyWeaponName && this.combat?.getWeaponStats) {
+    const isRealWeapon =
+      typeof enemyWeaponName === 'string' &&
+      (isSwordItemName(enemyWeaponName) ||
+        isAxeItemName(enemyWeaponName) ||
+        enemyWeaponName === 'mace' ||
+        enemyWeaponName === 'trident');
+    if (isRealWeapon && this.combat?.getWeaponStats) {
       const stats = this.combat.getWeaponStats(enemyWeaponName);
-      if (stats?.cooldownMs) {
+      if (stats?.cooldownMs && stats.cooldownMs >= 450) {
         this.opponentEstimatedCooldown = stats.cooldownMs;
       }
     } else if (this.opponentAttackTimestamps.length >= 2) {
       const len = this.opponentAttackTimestamps.length;
       const delta = this.opponentAttackTimestamps[len - 1] - this.opponentAttackTimestamps[len - 2];
-      if (delta >= 250 && delta <= 1700) {
+      if (delta >= 400 && delta <= 1700) {
         this.opponentEstimatedCooldown = Math.round(this.opponentEstimatedCooldown * 0.55 + delta * 0.45);
       }
     }
@@ -726,12 +769,27 @@ class CombatAI {
 
     const targetOnGround = typeof ctx.targetOnGround === 'boolean' ? ctx.targetOnGround : Boolean(te.onGround);
     const targetVelY = typeof ctx.targetVelY === 'number' ? ctx.targetVelY : (te.velocity?.y ?? 0);
+    const vel = ctx.targetVel || te.velocity || { x: 0, z: 0 };
+    const horizSpeed = Math.hypot(vel.x || 0, vel.z || 0);
+    let awayDot = 0;
+    if (ctx.botPos && te.position) {
+      const rx = te.position.x - ctx.botPos.x;
+      const rz = te.position.z - ctx.botPos.z;
+      const rLen = Math.hypot(rx, rz);
+      if (rLen > 0.01) {
+        awayDot = ((vel.x || 0) * rx + (vel.z || 0) * rz) / rLen;
+      }
+    }
 
     if (
-      this.opponentLastOnGround &&
-      !targetOnGround &&
-      targetVelY > 0.22 &&
-      ctx.now - this.combat.lastTargetHurtAt < 280
+      isLikelyJumpReset({
+        wasOnGround: this.opponentLastOnGround,
+        isOnGround: targetOnGround,
+        velY: targetVelY,
+        msSinceTargetHurt: ctx.now - this.combat.lastTargetHurtAt,
+        horizSpeed,
+        awayDot,
+      })
     ) {
       this.opponentJumpResetDetected = true;
       this.savedJumpResetPrior = true;
@@ -956,7 +1014,7 @@ class CombatAI {
     const activeItemName = activeOffhand
       ? targetEntity.equipment?.[1]?.name || ''
       : targetEntity.equipment?.[0]?.name || targetEntity.heldItem?.name || '';
-    return activeItemName !== 'shield';
+    return isConsumableItemName(activeItemName);
   }
 
   onTargetDamaged(targetEntity) {
@@ -1049,7 +1107,13 @@ class CombatAI {
     for (const step of [1.05, 1.55]) {
       const checkPos = targetEntity.position.offset(dirX * step, 0.5, dirZ * step);
       const block = this.bot.blockAt(checkPos);
-      if (block && block.boundingBox === 'block' && !block.name?.includes('air')) {
+      if (
+        block &&
+        block.boundingBox === 'block' &&
+        block.name !== 'air' &&
+        block.name !== 'cave_air' &&
+        block.name !== 'void_air'
+      ) {
         return true;
       }
     }
@@ -1141,7 +1205,7 @@ class CombatAI {
         const wantsSword = kit.hasSword;
         const hasRightWeapon = wantsSword
           ? heldName.includes('sword')
-          : (heldName.includes('axe') && !heldName.includes('pickaxe')) || heldName === 'mace';
+          : isAxeItemName(heldName) || heldName === 'mace';
         if (!hasRightWeapon && (kit.hasSword || kit.hasAxe)) {
           this.bot.utils.equipWeapon(wantsSword).catch(() => {});
         }
@@ -1166,7 +1230,7 @@ class CombatAI {
       const wantsSword = kit.hasSword;
       const hasRightWeapon = wantsSword
         ? heldName.includes('sword')
-        : (heldName.includes('axe') && !heldName.includes('pickaxe')) || heldName === 'mace';
+        : isAxeItemName(heldName) || heldName === 'mace';
 
       if (!hasRightWeapon && (kit.hasSword || kit.hasAxe)) {
         this.bot.utils.equipWeapon(wantsSword).catch(() => {});
@@ -1207,7 +1271,17 @@ class CombatAI {
     const combinedPing = targetPing + botPing;
     const isHighPing = combinedPing >= 100 || botPing >= 65;
 
-    this.observeOpponentPhysics({ ...ctx, isHighPing });
+    const shieldDisabled = now < this.targetShieldDisabledUntil;
+    const rawTargetRetreating = this.isTargetRetreating(ctx.botPos, ctx.targetEntity, ctx.targetVel);
+    const targetApproaching = this.isTargetApproaching(ctx.botPos, ctx.targetEntity, ctx.targetVel);
+    const targetFacingAway = this.isTargetFacingAway(ctx.botPos, ctx.targetEntity);
+    const hitAgeForRetreat = now - (this.combat.lastHitLandedOnTarget || 0);
+    const targetRetreating = Boolean(
+      rawTargetRetreating &&
+      (targetFacingAway || hitAgeForRetreat >= 650 || (ctx.targetOnGround && hitAgeForRetreat > 320))
+    );
+
+    this.observeOpponentPhysics({ ...ctx, targetRetreating, targetApproaching, isHighPing });
 
     const enemySwingAge = now - this.lastTargetSwingAt;
     const enemyCooldown = this.opponentEstimatedCooldown || 625;
@@ -1220,10 +1294,6 @@ class CombatAI {
       this.combat.lastHurtAt < this.lastTargetSwingAt - 30;
     let deflectPunishActive = now < this.deflectPunishUntil;
 
-    const shieldDisabled = now < this.targetShieldDisabledUntil;
-    const targetRetreating = this.isTargetRetreating(ctx.botPos, ctx.targetEntity, ctx.targetVel);
-    const targetApproaching = this.isTargetApproaching(ctx.botPos, ctx.targetEntity, ctx.targetVel);
-    const targetFacingAway = this.isTargetFacingAway(ctx.botPos, ctx.targetEntity);
     const botHp = this.bot.health ?? 20;
     const targetEatingOrUsing = Boolean(
       ctx.targetUsingNonShield || this.isTargetUsingNonShieldItem(ctx.targetEntity)
@@ -1494,7 +1564,7 @@ class CombatAI {
       (this.combat.consecutiveHitsLanded >= 1 ||
         swordState === 'TRADE_EXCHANGE' ||
         targetHasMomentum ||
-        ctx.targetApproaching)
+        targetApproaching)
     );
     // Hold grounded stack ONLY for 1 extra outer-edge air-stack hit when enemy is rising/airborne mid-combo at >= 2.45m
     const stackHoldBeforeCrit = Boolean(
@@ -1593,7 +1663,7 @@ class CombatAI {
     const enemyPCritDiving = Boolean(
       !critSuppressed &&
       !ctx.recentlyHit &&
-      !ctx.targetRetreating &&
+      !targetRetreating &&
       ctx.targetAirborne &&
       targetApproaching &&
       ctx.targetAimingAtMe &&
@@ -1688,7 +1758,7 @@ class CombatAI {
     const sprintResetStyle =
       ctx.distance <= 2.45 && this.opponentStyle !== 'scritter'
         ? 'wTap'
-        : w.comboToCrit >= 0.78
+        : w.comboToCrit >= 0.86
           ? 'wTap'
           : 'pausingWTap';
 
@@ -1715,7 +1785,7 @@ class CombatAI {
     } else if (swordState === 'FLYOUT_EXIT') {
       mode = 'flyout';
       useFlyoutCrit = !this.lastFlyoutHadCrit && !critSuppressed && reach <= 3.00 && !targetEatingOrUsing;
-      useStrafeFlyoutCrit = !this.lastFlyoutHadCrit && (useFlyoutCrit || reach <= 3.15);
+      useStrafeFlyoutCrit = !this.lastFlyoutHadCrit && !critSuppressed && (useFlyoutCrit || reach <= 3.15);
       useCritSpam = useFlyoutCrit;
       useStraightLine = false;
       useStrafe = true;
@@ -1733,6 +1803,11 @@ class CombatAI {
       useStrafe = false;
       this.deflectIntentUntil = now + 520;
       actionTag = this.combat.reverseDeflectWindow ? 'reverse_deflect' : 'deflect_stun';
+    } else if (now < this.combat.sHoldDeflectUntil && reach <= 2.9) {
+      mode = 'deflect';
+      actionTag = 's_hold_deflect';
+      useStraightLine = false;
+      useStrafe = true;
     } else if (
       // Out-of-Reach Flyout Follow-up -> Sprint-Jump Lunge Uppercut Crit into Quick Combo!
       this.lastFlyoutEndedAt > 0 &&
@@ -2001,7 +2076,7 @@ class CombatAI {
         targetFacingAway ||
         enemyPCritDiving ||
         (!ctx.targetAimingAtMe && (reach >= 1.35 || !ctx.botOnGround) && reach <= 2.30) ||
-        (!ctx.targetRetreating && (reach >= 1.15 || !ctx.botOnGround) && reach <= 1.85 && ctx.cooldownProgress < 0.58 && (hasFullMomentum || !ctx.botOnGround));
+        (!targetRetreating && (reach >= 1.15 || !ctx.botOnGround) && reach <= 1.85 && ctx.cooldownProgress < 0.58 && (hasFullMomentum || !ctx.botOnGround));
       useLungeDCrit = true;
       useSprintCrit = reach >= 2.05;
       useHopCrit = !useDCritBackStab && targetRetreating && reach >= 2.65 && reach <= 3.15;
@@ -2259,7 +2334,7 @@ class CombatAI {
       !targetLowHp &&
       !targetEatingOrUsing &&
       !targetFacingAway &&
-      !ctx.targetRetreating
+      !targetRetreating
     );
 
     // Kylaz Sub-100% Tempo Engine: fire at 84.6% (Tick 11 = 548ms, >0.90 scale -> full KB & 1.5x Crit!) across
@@ -2302,7 +2377,7 @@ class CombatAI {
       usePickHit ||
       useFallingSprintHit ||
       ctx.targetAirborne ||
-      ctx.targetApproaching ||
+      targetApproaching ||
       targetEatingOrUsing ||
       targetLowHp ||
       targetRetreating ||
@@ -2319,7 +2394,7 @@ class CombatAI {
       reach < 2.55 &&
       enemyOnCooldown &&
       !ctx.targetAirborne &&
-      !ctx.targetApproaching &&
+      !targetApproaching &&
       !targetLowHp &&
       !targetEatingOrUsing &&
       !targetRetreating &&

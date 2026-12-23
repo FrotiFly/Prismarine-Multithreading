@@ -15,6 +15,18 @@ const {
   computeHumanAimParams,
   shouldJumpWhileEating,
   classifyHurtDeflectAction,
+  isAxeItemName,
+  isSwordItemName,
+  computeEvasiveStrafeSide,
+  computeHurtTimerRemaining,
+  isWantsCritMode,
+  shouldRecalculateTargetMotion,
+  isLikelyPvpHitOnBot,
+  isLikelyOurHitOnTarget,
+  isConsumableItemName,
+  isLikelyJumpReset,
+  shouldTriggerBand4Pot,
+  estimateTargetArmorReduction,
 } = require('../JS/CombatInvariants.js');
 
 test('advanceSprintResyncStage enforces explicit stop_sprinting -> start_sprinting sequence after KB hits', () => {
@@ -447,4 +459,228 @@ test('classifyHurtDeflectAction restores reachable S-Tap Deflect and keeps Sprin
     }),
     'none'
   );
+});
+
+test('isAxeItemName and isSwordItemName reject waxed blocks and pickaxes', () => {
+  assert.equal(isAxeItemName('diamond_axe'), true);
+  assert.equal(isAxeItemName('netherite_axe'), true);
+  assert.equal(isAxeItemName('wooden_axe'), true);
+  assert.equal(isAxeItemName('waxed_copper_block'), false);
+  assert.equal(isAxeItemName('waxed_exposed_cut_copper'), false);
+  assert.equal(isAxeItemName('diamond_pickaxe'), false);
+  assert.equal(isAxeItemName('axe'), false);
+  assert.equal(isAxeItemName(null), false);
+
+  assert.equal(isSwordItemName('netherite_sword'), true);
+  assert.equal(isSwordItemName('diamond_sword'), true);
+  assert.equal(isSwordItemName('swordfish'), false);
+});
+
+test('computeEvasiveStrafeSide cuts away from enemy crosshair offset', () => {
+  // Positive enemyAimOffset = enemy aiming toward bot's right -> strafe left
+  assert.equal(computeEvasiveStrafeSide(0.25, 'right'), 'left');
+  // Negative enemyAimOffset = enemy aiming toward bot's left -> strafe right
+  assert.equal(computeEvasiveStrafeSide(-0.25, 'left'), 'right');
+  // Invalid values preserve fallback
+  assert.equal(computeEvasiveStrafeSide(NaN, 'right'), 'right');
+});
+
+test('computeHurtTimerRemaining depends only on bot ping, never shortening for high target ping', () => {
+  const now = 10000;
+  const hitAt = 9600; // 400ms elapsed since confirmed hurt
+  const lowBotLowTarget = computeHurtTimerRemaining({
+    now,
+    botPing: 20,
+    lastConfirmedHitAt: hitAt,
+    hurtTimerMs: 500,
+    bufferMs: 15,
+  });
+  // With 20ms bot ping: pingCompMs = floor(20 * 0.95) = 19ms -> rem = 515 - 19 - 400 = 96ms
+  assert.equal(lowBotLowTarget, 96);
+
+  // High bot ping caps at 165ms
+  const highBot = computeHurtTimerRemaining({
+    now: 9900,
+    botPing: 250,
+    lastConfirmedHitAt: 9600,
+    hurtTimerMs: 500,
+    bufferMs: 15,
+  });
+  assert.equal(highBot, 50); // 515 - 165 - 300 = 50
+});
+
+test('isWantsCritMode includes flyout crit flags consistently across movement and attack', () => {
+  assert.equal(isWantsCritMode({ useFlyoutCrit: true }), true);
+  assert.equal(isWantsCritMode({ useStrafeFlyoutCrit: true }), true);
+  assert.equal(isWantsCritMode({ useFlyoutCrit: true, useFallingSprintHit: true }), false);
+  assert.equal(isWantsCritMode({ useStrafeFlyoutCrit: true, stayGroundedForTrade: true }), false);
+  assert.equal(isWantsCritMode({ mode: 'combo' }), false);
+});
+
+test('shouldRecalculateTargetMotion skips unchanged ticks until 150ms stale timeout', () => {
+  const p = { x: 10, y: 64, z: -5 };
+  assert.deepEqual(
+    shouldRecalculateTargetMotion({ prevPos: p, nextPos: { x: 10, y: 64, z: -5 }, elapsedMs: 50 }),
+    { recalc: false, staleDecay: false }
+  );
+  assert.deepEqual(
+    shouldRecalculateTargetMotion({ prevPos: p, nextPos: { x: 10.22, y: 64, z: -5 }, elapsedMs: 100 }),
+    { recalc: true, staleDecay: false }
+  );
+  assert.deepEqual(
+    shouldRecalculateTargetMotion({ prevPos: p, nextPos: { x: 10, y: 64, z: -5 }, elapsedMs: 150 }),
+    { recalc: true, staleDecay: true }
+  );
+});
+
+test('PvP damage guards filter fall/fire damage on bot and unrelated target damage', () => {
+  assert.equal(isLikelyPvpHitOnBot({ hasTarget: false, hurtDist: 2.0 }), false);
+  assert.equal(isLikelyPvpHitOnBot({ hasTarget: true, hurtDist: 9.0, lastEnemySwingAgoMs: 1200 }), false);
+  assert.equal(isLikelyPvpHitOnBot({ hasTarget: true, hurtDist: 3.1, lastEnemySwingAgoMs: 900 }), true);
+  assert.equal(isLikelyPvpHitOnBot({ hasTarget: true, hurtDist: 7.2, lastEnemySwingAgoMs: 250 }), true);
+
+  assert.equal(
+    isLikelyOurHitOnTarget({ hasPendingSwing: false, lastAttackAgoMs: 1200, targetDist: 2.8 }),
+    false
+  );
+  assert.equal(
+    isLikelyOurHitOnTarget({ hasPendingSwing: true, pendingSwingAgeMs: 180, whiffTimeoutMs: 320 }),
+    true
+  );
+  assert.equal(
+    isLikelyOurHitOnTarget({ hasPendingSwing: false, lastAttackAgoMs: 220, targetDist: 3.2 }),
+    true
+  );
+});
+
+test('I1 sanitizeProfileStats preserves long single duels while trimming corrupt inflation', () => {
+  const longDuel = sanitizeProfileStats({
+    username: 'MarathonPlayer',
+    roundsFought: 1,
+    totalTradesWon: 65,
+    totalTradesLost: 56,
+  });
+  assert.equal(longDuel.totalTradesWon, 65);
+  assert.equal(longDuel.totalTradesLost, 56);
+});
+
+test('I2 mergeProfilesWithDeltas allows newer false jumpResetDetected to clear stale flag', () => {
+  const diskData = {
+    tester: {
+      username: 'Tester',
+      opponentStyle: 'combo_player',
+      jumpResetDetected: true,
+      roundsFought: 2,
+      totalTradesWon: 10,
+      totalTradesLost: 10,
+      updatedAt: 1000,
+    },
+  };
+  const memMap = new Map([
+    [
+      'tester',
+      {
+        username: 'Tester',
+        opponentStyle: 'combo_player',
+        jumpResetDetected: false,
+        roundsFought: 2,
+        totalTradesWon: 10,
+        totalTradesLost: 10,
+        updatedAt: 2000,
+      },
+    ],
+  ]);
+  const merged = mergeProfilesWithDeltas(diskData, memMap, new Map(), 200);
+  assert.equal(merged.tester.jumpResetDetected, false);
+});
+
+test('I3 canExecuteSwordAttack allows normal non-crit hits when sprinting is unavailable', () => {
+  assert.deepEqual(
+    canExecuteSwordAttack({
+      isCritStrike: false,
+      spectraAttackStrength: 0.94,
+      sprintResyncStage: 'need_stop',
+      serverSprintActive: false,
+      canSprint: false,
+    }),
+    { ok: true, reason: null }
+  );
+  // Still rejects undercharged hits even when canSprint=false
+  assert.deepEqual(
+    canExecuteSwordAttack({
+      isCritStrike: false,
+      spectraAttackStrength: 0.75,
+      canSprint: false,
+    }),
+    { ok: false, reason: 'undercharged_guard' }
+  );
+});
+
+test('H2 shouldTriggerBand4Pot prevents wasting double pots at high HP', () => {
+  assert.deepEqual(
+    shouldTriggerBand4Pot({ hp: 16, dangerScore: 1.31, tCrit: 1.0, singleHitLethal: false }),
+    { urgentHeal: false, doublePot: false }
+  );
+  assert.deepEqual(
+    shouldTriggerBand4Pot({ hp: 11, dangerScore: 1.15, tCrit: 1.0, singleHitLethal: false }),
+    { urgentHeal: true, doublePot: false }
+  );
+  assert.deepEqual(
+    shouldTriggerBand4Pot({ hp: 6.5, dangerScore: 1.25, tCrit: 1.0, singleHitLethal: false }),
+    { urgentHeal: true, doublePot: true }
+  );
+  assert.deepEqual(
+    shouldTriggerBand4Pot({ hp: 16, dangerScore: 2.0, tCrit: 1.0, singleHitLethal: true }),
+    { urgentHeal: true, doublePot: true }
+  );
+});
+
+test('A2 isLikelyJumpReset filters ordinary awayward knockback', () => {
+  // Ordinary KB launches player upward AND away rapidly -> NOT a jump reset
+  assert.equal(
+    isLikelyJumpReset({
+      wasOnGround: true,
+      isOnGround: false,
+      velY: 0.36,
+      msSinceTargetHurt: 100,
+      horizSpeed: 0.35,
+      awayDot: 0.32,
+    }),
+    false
+  );
+  // Real sprint jump reset cancels awayward KB
+  assert.equal(
+    isLikelyJumpReset({
+      wasOnGround: true,
+      isOnGround: false,
+      velY: 0.38,
+      msSinceTargetHurt: 100,
+      horizSpeed: 0.14,
+      awayDot: 0.04,
+    }),
+    true
+  );
+});
+
+test('A6 isConsumableItemName excludes bows and shields while recognizing healing items', () => {
+  assert.equal(isConsumableItemName('bow'), false);
+  assert.equal(isConsumableItemName('crossbow'), false);
+  assert.equal(isConsumableItemName('shield'), false);
+  assert.equal(isConsumableItemName('golden_apple'), true);
+  assert.equal(isConsumableItemName('enchanted_golden_apple'), true);
+  assert.equal(isConsumableItemName('potion'), true);
+  assert.equal(isConsumableItemName('cooked_beef'), true);
+});
+
+test('A10 estimateTargetArmorReduction scales damage estimate by equipped armor', () => {
+  assert.equal(estimateTargetArmorReduction([]), 1.0);
+  const fullNeth = [
+    { name: 'netherite_sword' },
+    { name: 'shield' },
+    { name: 'netherite_boots' },
+    { name: 'netherite_leggings' },
+    { name: 'netherite_chestplate' },
+    { name: 'netherite_helmet' },
+  ];
+  assert.ok(estimateTargetArmorReduction(fullNeth) < 0.45);
 });

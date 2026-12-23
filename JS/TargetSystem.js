@@ -368,6 +368,14 @@ class TargetSystem {
     stat.lastHitByMeAt = Date.now();
   }
 
+  rollbackHitDealt(username, amount = 6) {
+    if (!username) return;
+    const stat = this.stats.get(username);
+    if (!stat) return;
+    stat.hitsLanded = Math.max(0, stat.hitsLanded - 1);
+    stat.damageDealt = Math.max(0, stat.damageDealt - Math.max(0, amount));
+  }
+
   /**
    * Attribute damage taken by the bot to the attacker in 1vN fights;
    * automatically adds surprise attackers to the target array when in combat.

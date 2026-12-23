@@ -45,8 +45,8 @@ const KEYWORD_EFFECT_MATCHERS = {
 
 function getWeaponScore(itemName, preferSword = true) {
   if (!itemName) return -1;
-  const isSword = itemName.includes('sword');
-  const isAxe = itemName.includes('axe') && !itemName.includes('pickaxe');
+  const isSword = itemName.endsWith('_sword');
+  const isAxe = itemName.endsWith('_axe');
   const isMace = itemName === 'mace';
   if (!isSword && !isAxe && !isMace) return -1;
 
@@ -120,7 +120,7 @@ class Utils {
     let bestScore = -1;
 
     for (const item of items) {
-      if (!item.name.includes('sword')) continue;
+      if (!item.name.endsWith('_sword')) continue;
       const score = getWeaponScore(item.name, true);
       if (score > bestScore) {
         bestScore = score;
@@ -136,7 +136,7 @@ class Utils {
     let bestScore = -1;
 
     for (const item of items) {
-      if (!item.name.includes('axe') || item.name.includes('pickaxe')) continue;
+      if (!item.name.endsWith('_axe')) continue;
       const score = getWeaponScore(item.name, false);
       if (score > bestScore) {
         bestScore = score;

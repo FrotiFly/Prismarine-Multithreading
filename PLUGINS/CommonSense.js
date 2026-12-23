@@ -38,11 +38,11 @@ class Commonsense {
     );
     if (isUsingNow) return;
     const heldName = this.bot.heldItem?.name;
-    if (heldName && (heldName.includes('sword') || heldName.includes('axe'))) return;
+    if (heldName && (heldName.endsWith('_sword') || heldName.endsWith('_axe'))) return;
 
     const weapon = this.bot.inventory
       .items()
-      .find((item) => item.name.includes('sword') || item.name.includes('axe'));
+      .find((item) => item.name.endsWith('_sword') || item.name.endsWith('_axe'));
 
     if (weapon) {
       await this.bot.equip(weapon, 'hand');
